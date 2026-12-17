@@ -129,6 +129,9 @@ class PerformanceRegressions(unittest.TestCase):
         for day, risk in ((90, 270), (91, 630), (92, 990), (93, 1350)):
             self.assertEqual(self.plan(day), ("a", "1.0.2"))
             self.assertEqual(json.loads(self.call("/summary")[1])["risk"], risk)
+        held = self.store.state.fleet.deployments["b"].open["lib"]
+        self.scan("b", "lib", "1.0.0", 93)
+        self.assertIs(self.store.state.fleet.deployments["b"].open["lib"], held)
         choices = self.store.state.fleet.patch_choices["lib"]
         self.assertEqual(choices.cohorts.cache_info().misses, 1)
         self.assertEqual(choices.profile.cache_info().misses, 4)
