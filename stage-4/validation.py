@@ -1,4 +1,4 @@
-"""Stage 1 request grammar and error responses."""
+"""Request grammar and error responses for Exposure Stage 4."""
 
 import json
 import re
@@ -127,16 +127,19 @@ def reset(body):
         settings(deployment)
 
 
+def ranges_list(kind, ranges):
+    require(type(ranges) is list and 1 <= len(ranges) <= 10, "Invalid ranges")
+    for interval in ranges:
+        bounds(kind, interval)
+
+
 def advisory(body):
     text(IDENTIFIER, body["advisory_id"], "advisory_id")
     text(PACKAGE, body["package"], "package")
     integer(body["severity"], "severity", 0, 100)
     integer(body["likelihood"], "likelihood", 0, 1000)
     kind = ecosystem(package_key(body)[0])
-    ranges = body["ranges"]
-    require(type(ranges) is list and 1 <= len(ranges) <= 10, "Invalid ranges")
-    for interval in ranges:
-        bounds(kind, interval)
+    ranges_list(kind, body["ranges"])
 
 
 def bounds(kind, interval):
@@ -174,7 +177,7 @@ def scan(packages):
         seen.add(name)
 
 
-def write(action, body):
+def write(action, body, ecosystem_kind=None):
     if action in ("release", "yank"):
         fields(body, ("day", "package", "version"),
                ("ecosystem", "requires") if action == "release" else ("ecosystem",))
@@ -186,8 +189,20 @@ def write(action, body):
         fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"),
                ("ecosystem",))
         advisory(body)
-    elif action == "exploit":
+    elif action == "amend":
+        fields(body, ("day",), ("ranges", "severity"))
+        require(len(body) > 1, "Expected an advisory amendment")
+        if "severity" in body:
+            integer(body["severity"], "severity", 0, 100)
+        if "ranges" in body:
+            ranges_list(ecosystem_kind, body["ranges"])
+    elif action == "withdraw":
         fields(body, ("day",))
+    elif action == "exploit":
+        fields(body, ("day",), ("since",))
+        integer(body["day"], "day", 0)
+        if "since" in body:
+            integer(body["since"], "since", 0, body["day"])
     elif action == "scan":
         fields(body, ("day", "packages"))
         scan(body["packages"])
@@ -204,6 +219,12 @@ def write(action, body):
         integer(body["day"], "day", 0)
         integer(body["from"], "from", body["day"])
         integer(body["until"], "until", body["from"])
+    elif action == "accept":
+        fields(body, ("deployment_id", "advisory_id", "until", "day"))
+        text(IDENTIFIER, body["deployment_id"], "deployment_id")
+        text(IDENTIFIER, body["advisory_id"], "advisory_id")
+        integer(body["day"], "day", 0)
+        integer(body["until"], "until", body["day"])
     elif action == "rotate":
         fields(body, ("day", "token"), ("role", "team_id"))
         require(len(body) == 3, "Expected exactly one token owner")

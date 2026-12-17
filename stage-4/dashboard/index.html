@@ -18,7 +18,7 @@
     <section class="hero" aria-labelledby="title">
       <div>
         <h1 id="title">Fleet exposure</h1>
-        <p>Monitor outstanding advisories and patch deadlines across your deployments.</p>
+        <p>Monitor outstanding advisories, dynamic patch deadlines, historical state, and accepted risk across your deployments.</p>
       </div>
       <form id="access" class="access">
         <label for="token">Ops token</label>
@@ -35,12 +35,18 @@
       <button id="retry" type="button">Retry</button>
     </div>
     <form id="history" class="history" hidden>
-      <label for="history-day">View as of day
+      <label for="history-day">As of day
         <input id="history-day" type="text" inputmode="numeric" pattern="[0-9]+"
                placeholder="Current" autocomplete="off">
       </label>
-      <button class="secondary" type="submit">View day</button>
-      <button class="secondary" id="history-current" type="button">Return to current</button>
+      <label for="history-known">Known on day
+        <input id="history-known" type="text" inputmode="numeric" pattern="[0-9]+"
+               placeholder="Latest" autocomplete="off">
+      </label>
+      <div class="history-actions">
+        <button class="secondary" type="submit">View day</button>
+        <button class="secondary" id="history-current" type="button">Return to current</button>
+      </div>
     </form>
     <div id="fleet" hidden>
       <section class="overview" aria-labelledby="overview-title">

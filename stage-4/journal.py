@@ -16,11 +16,14 @@ LEGACY_TEXT = "exposure-stage-1-journal"
 LEGACY_PACKED = "exposure-stage-1-journal-zlib"
 STAGE2_TEXT = "exposure-stage-2-journal"
 STAGE2_PACKED = "exposure-stage-2-journal-zlib"
-TEXT = "exposure-stage-3-journal"
-PACKED = "exposure-stage-3-journal-zlib"
+STAGE3_TEXT = "exposure-stage-3-journal"
+STAGE3_PACKED = "exposure-stage-3-journal-zlib"
+TEXT = "exposure-stage-4-journal"
+PACKED = "exposure-stage-4-journal-zlib"
 LEGACY = (LEGACY_TEXT, LEGACY_PACKED)
 STAGE2 = (STAGE2_TEXT, STAGE2_PACKED)
-COMPRESSED = (PACKED, LEGACY_PACKED, STAGE2_PACKED)
+STAGE3 = (STAGE3_TEXT, STAGE3_PACKED)
+COMPRESSED = (PACKED, LEGACY_PACKED, STAGE2_PACKED, STAGE3_PACKED)
 LEGACY_HEADER = re.compile(rb'^\{"format":"exposure-stage-1-journal","sha256":"([0-9a-f]{64})","initial":')
 EVENT_BOUNDARY = re.compile(rb'\],(?=\["(?:feed|scanner|ops)",)')
 
@@ -120,13 +123,22 @@ def read(payload):
     check.fields(document, ("format", "sha256", "initial", "journal"), ("migration",))
     format_name, digest, initial, entries = (document[k] for k in
                                              ("format", "sha256", "initial", "journal"))
-    check.require(format_name in (TEXT, PACKED, *LEGACY, *STAGE2) and type(digest) is str
+    check.require(format_name in (TEXT, PACKED, *LEGACY, *STAGE2, *STAGE3) and type(digest) is str
                   and re.fullmatch(r"[0-9a-f]{64}", digest)
                   and type(entries) is list, "Invalid export format")
     if initial is not None:
         check.reset(initial)
     migration = document.get("migration")
     if format_name in (TEXT, PACKED):
+        check.fields(migration, ("as_of_floor", "known_floor", "scan_floor",
+                                 "stage2_events", "stage3_events"))
+        for key in ("as_of_floor", "known_floor", "scan_floor", "stage2_events", "stage3_events"):
+            check.integer(migration[key], key, 0)
+        check.require(migration["as_of_floor"] <= migration["known_floor"] == migration["scan_floor"]
+                      and migration["stage2_events"] <= migration["stage3_events"],
+                      "Invalid migration metadata")
+        meta = check.encode(migration)
+    elif format_name in STAGE3:
         check.fields(migration, ("floor", "events"))
         check.integer(migration["floor"], "history floor", 0)
         check.integer(migration["events"], "prior journal length", 0)

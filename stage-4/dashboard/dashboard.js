@@ -12,10 +12,12 @@ const metrics = document.querySelector(".metrics");
 const results = document.querySelector("#results");
 const historyForm = document.querySelector("#history");
 const historyDay = document.querySelector("#history-day");
+const historyKnown = document.querySelector("#history-known");
 const currentDay = document.querySelector("#history-current");
 const summary = ["day", "open_exposures", "overdue", "exploited_open", "risk"];
 let activeToken = "";
 let asOf = "";
+let known = "";
 let request;
 let summaryRequest;
 
@@ -28,7 +30,7 @@ async function get(path, token, signal) {
     failure.authentication = true;
     throw failure;
   }
-  if (response.status === 422) throw new Error("That day is outside the available history.");
+  if (response.status === 422) throw new Error("That day or known cutoff is outside the available history.");
   if (!response.ok) throw new Error("The fleet could not be loaded. Try again.");
   // Preserve exact decimal days and counters on browsers that parse JSON numbers as doubles.
   const raw = await response.text();
@@ -57,10 +59,17 @@ function exposure(row) {
     element("span", state, `${name}-state`, `state ${state}`),
   );
   const info = element("dl", undefined, undefined, "detail");
-  for (const [label, value] of [["Advisory", row.advisory_id], ["Opened on day", row.opened_day],
-    ["Top-level packages", row.via?.join(", ") || "None"]]) {
+  const acceptedText = row.accepted_until !== null && row.accepted_until !== undefined
+    ? `Day ${row.accepted_until}`
+    : "Not accepted";
+  for (const [label, value, cls] of [
+    ["Advisory", row.advisory_id, undefined],
+    ["Opened on day", row.opened_day, undefined],
+    ["Accepted until", acceptedText, row.accepted_until !== null ? "accepted-note" : undefined],
+    ["Top-level packages", row.via?.join(", ") || "None", undefined],
+  ]) {
     const pair = element("div");
-    pair.append(element("dt", label), element("dd", value));
+    pair.append(element("dt", label), element("dd", value, undefined, cls));
     info.append(pair);
   }
   details.append(heading, info);
@@ -74,6 +83,13 @@ function clearFleet() {
   for (const key of summary) testId(`summary-${key.replaceAll("_", "-")}`).textContent = "";
 }
 
+function historyParams(base) {
+  const query = new URLSearchParams(base || {});
+  if (asOf) query.set("as_of", asOf);
+  if (known) query.set("known", known);
+  return query;
+}
+
 async function load(token, full, refreshing = false) {
   request?.abort();
   const controller = new AbortController();
@@ -81,10 +97,11 @@ async function load(token, full, refreshing = false) {
   if (full) {
     summaryRequest?.controller.abort();
     const summaryController = new AbortController();
+    const summaryQuery = historyParams();
+    const summaryPath = summaryQuery.toString() ? `/summary?${summaryQuery}` : "/summary";
     summaryRequest = {
       controller: summaryController,
-      response: get(asOf ? `/summary?${new URLSearchParams({as_of: asOf})}` : "/summary",
-        token, summaryController.signal),
+      response: get(summaryPath, token, summaryController.signal),
     };
   }
   // Filters replace only the exposure read. A refresh still owes its summary.
@@ -97,9 +114,8 @@ async function load(token, full, refreshing = false) {
   metrics.hidden = Boolean(pendingSummary);
   if (pendingSummary) activity.textContent = "Loading fleet…";
   try {
-    const query = new URLSearchParams({limit: "50"});
+    const query = historyParams({limit: "50"});
     if (filter.value) query.set("ecosystem", filter.value);
-    if (asOf) query.set("as_of", asOf);
     const [overview] = await Promise.all([
       pendingSummary?.response,
       get(`/exposures?${query}`, token, controller.signal).then(data => {
@@ -118,8 +134,10 @@ async function load(token, full, refreshing = false) {
     }
     activeToken = token;
     historyForm.hidden = false;
-    currentDay.hidden = !asOf;
-    document.querySelector("#day-label").textContent = asOf ? "Historical day" : "Current day";
+    currentDay.hidden = !asOf && !known;
+    document.querySelector("#day-label").textContent = asOf
+      ? (known ? `As of (known d${known})` : "Historical day")
+      : "Current day";
     fleet.hidden = false;
   } catch (failure) {
     if (request !== controller) return;
@@ -147,7 +165,9 @@ form.addEventListener("submit", event => {
   event.preventDefault();
   activeToken = "";
   asOf = "";
+  known = "";
   historyDay.value = "";
+  historyKnown.value = "";
   historyForm.hidden = true;
   load(field.value, true);
 });
@@ -156,11 +176,12 @@ document.querySelector("#retry").addEventListener("click", () => load(activeToke
 filter.addEventListener("change", () => load(activeToken, false));
 historyForm.addEventListener("submit", event => {
   event.preventDefault();
-  asOf = historyDay.value;
-  currentDay.hidden = !asOf;
+  asOf = historyDay.value.trim();
+  known = historyKnown.value.trim();
+  currentDay.hidden = !asOf && !known;
   load(activeToken, true, true);
 });
 currentDay.addEventListener("click", () => {
-  asOf = historyDay.value = "";
+  asOf = known = historyDay.value = historyKnown.value = "";
   load(activeToken, true, true);
 });
