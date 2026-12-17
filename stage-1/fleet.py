@@ -3,6 +3,7 @@
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
+from itertools import accumulate
 
 import planner
 from validation import conflict, missing, version_number
@@ -61,6 +62,7 @@ class Deployment:
     last_scan_day: int | None = None
     # advisory id -> (opened day, fix-by day), for each package in inventory
     open: dict = field(default_factory=dict)
+    patch_targets: dict = field(default_factory=dict)
 
     def view(self):
         return {**self.settings, "last_scan_day": self.last_scan_day,
@@ -81,6 +83,9 @@ class Fleet:
         self.used_tokens = set()
         self.coverage = defaultdict(dict)
         self.cached_summary = None
+        self.patch_choices = {}
+        self.patch_rank = None
+        self.risk_profiles = {}
         if initial is not None:
             for role in ("ops", "feed", "scanner"):
                 self.assign_token((role, ""), initial[f"{role}_token"])
@@ -129,6 +134,8 @@ class Fleet:
             if exposures:
                 opened[name] = exposures
         dep.open = opened
+        dep.patch_targets = {name: target for name, target in dep.patch_targets.items()
+                             if dep.packages.get(name) == inventory.get(name) and name in opened}
         dep.packages = inventory
         dep.last_scan_day = day
 
@@ -157,6 +164,16 @@ class Fleet:
         status, answer = getattr(self, f"write_{action}")(ident, body, saved_plan)
         if day != self.day or action in ("publish", "exploit", "scan", "change"):
             self.cached_summary = None
+        if action in ("release", "publish", "exploit", "scan", "change"):
+            self.patch_rank = None
+        if action in ("release", "publish"):
+            self.patch_choices.pop(body["package"], None)
+        if action == "exploit":
+            self.patch_choices.pop(self.advisories[ident].view["package"], None)
+        if action in ("publish", "exploit"):
+            self.risk_profiles.clear()
+        if action == "scan":
+            self.risk_profiles.pop(ident, None)
         self.day = day
         return status, answer
 
@@ -240,18 +257,29 @@ class Fleet:
     def summary(self):
         if self.cached_summary is None:
             exposures = overdue = exploited = total = 0
-            for dep in self.deployments.values():
-                criticality = dep.settings["criticality"]
-                for held in dep.open.values():
-                    exposures += len(held)
-                    for aid, (_, due) in held.items():
-                        advisory = self.advisories[aid]
-                        past_due = self.day > due
-                        flagged = advisory.view["exploited_day"] is not None
-                        overdue += past_due
-                        exploited += flagged
-                        total += criticality * advisory.view["severity"] * (
-                            10 if flagged else 1) * (5 if past_due else 1)
+            for ident, dep in self.deployments.items():
+                if ident not in self.risk_profiles:
+                    self.risk_profiles[ident] = self.risk_profile(dep)
+                dates, flags, weights = self.risk_profiles[ident]
+                past_due = bisect_right(dates, self.day - 1)
+                exposures += len(dates)
+                overdue += past_due
+                exploited += flags
+                total += dep.settings["criticality"] * (weights[-1] + 4 * weights[past_due])
             self.cached_summary = {"day": self.day, "open_exposures": exposures, "overdue": overdue,
                                    "exploited_open": exploited, "risk": total}
         return self.cached_summary
+
+    def risk_profile(self, dep):
+        dates_and_weights = []
+        exploited = 0
+        for held in dep.open.values():
+            for aid, (_, due) in held.items():
+                advisory = self.advisories[aid]
+                flagged = advisory.view["exploited_day"] is not None
+                exploited += flagged
+                dates_and_weights.append((due, advisory.view["severity"] * (10 if flagged else 1)))
+        dates_and_weights.sort()
+        dates = [day for day, _ in dates_and_weights]
+        weights = list(accumulate((weight for _, weight in dates_and_weights), initial=0))
+        return dates, exploited, weights

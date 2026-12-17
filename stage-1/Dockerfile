@@ -6,7 +6,7 @@ ENV PYTHONUNBUFFERED=1 \
     EXPOSURE_DB=/var/lib/exposure/state.sqlite3
 
 WORKDIR /app
-COPY validation.py planner.py fleet.py service.py ./
+COPY validation.py planner.py fleet.py journal.py service.py ./
 RUN mkdir -p /var/lib/exposure && chown 65532:65532 /var/lib/exposure
 USER 65532:65532
 

@@ -1,17 +1,17 @@
 """HTTP API and transactional journal for Exposure Stage 1."""
 
-import hashlib
-import hmac
 import os
 import re
 import socket
 import sqlite3
 import sys
 import threading
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+import journal
 import planner
 import validation as check
 from fleet import Fleet
@@ -96,13 +96,22 @@ class State:
         self.initial = initial
         self.fleet = Fleet(initial)
         self.retries = {}
-        self.events = []
+        self.journal = journal.Journal()
 
     def remember(self, caller, key, path, body_bytes, status, response, event):
         self.retries[(caller, key)] = path, body_bytes, status, response
-        self.events.append(event)
+        self.journal.append(event)
 
     def restore(self, event):
+        # A scan's canonical request and receipt are already encoded in the row.
+        # Adjacent deployments often report the same inventory. Validate that
+        # request once and independently check every deployment's receipt.
+        match = SCAN_RECORD.match(event)
+        if match is not None:
+            body_bytes, marker, answer = event[match.end():].partition(b",[200,")
+            if marker:
+                self.restore_scan(match, body_bytes, answer, event)
+                return
         entry = check.decode(event)
         check.require(type(entry) is list and len(entry) == 5, "Invalid journal entry")
         role, key, path, body, result = entry
@@ -126,28 +135,25 @@ class State:
         check.require(check.encode(entry) == event, "Invalid journal encoding")
         self.remember(caller, key, path, check.encode(body), status, check.encode(answer), event)
 
-    @staticmethod
-    def export(initial, events):
-        initial = check.encode(initial)
-        journal = b"[" + b",".join(events) + b"]"
-        digest = hashlib.sha256(initial + b"\n" + journal).hexdigest().encode()
-        return (b'{"format":"exposure-stage-1-journal","sha256":"' + digest +
-                b'","initial":' + initial + b',"journal":' + journal + b"}")
+    def restore_scan(self, match, body_bytes, answer, event):
+        key = check.decode(match[1])
+        ident = match[2].decode("ascii")
+        caller = "scanner", ""
+        validate_key(key)
+        check.require(check.encode(key) == match[1] and caller in self.fleet.active_tokens
+                      and (caller, key) not in self.retries, "Invalid journal caller or key")
+        self.fleet.deployment(ident, caller)
+        body, packages = scan_receipt_parts(body_bytes)
+        status, computed = execute(self.fleet, "scan", ident, body)
+        check.require(status == 200, "Invalid stored scan response")
+        computed["deployment"]["packages"] = None
+        response = check.encode(computed).replace(b'"packages":null', packages, 1)
+        check.require(answer == response + b"]]", "Invalid stored scan response")
+        self.remember(caller, key, f"/deployments/{ident}/scans", body_bytes, status, response, event)
 
     @classmethod
-    def import_document(cls, document):
-        check.fields(document, ("format", "sha256", "initial", "journal"))
-        checksum = document["sha256"]
-        check.require(document["format"] == "exposure-stage-1-journal" and
-                      type(checksum) is str and re.fullmatch(r"[0-9a-f]{64}", checksum) and
-                      type(document["journal"]) is list, "Invalid export format")
-        initial = document["initial"]
-        if initial is not None:
-            check.reset(initial)
-        events = list(map(check.encode, document["journal"]))
-        journal = b"[" + b",".join(events) + b"]"
-        expected = hashlib.sha256(check.encode(initial) + b"\n" + journal).hexdigest()
-        check.require(hmac.compare_digest(checksum, expected), "Invalid export checksum")
+    def import_document(cls, payload):
+        initial, events = journal.read(payload)
         state = cls(initial)
         try:
             for event in events:
@@ -155,6 +161,18 @@ class State:
         except check.Refusal:
             check.require(False, "Invalid export journal")
         return state
+
+
+SCAN_RECORD = re.compile(rb'^\["scanner",("(?:[^"\\]|\\.)*"),"/deployments/([A-Za-z0-9_.:-]+)/scans",')
+
+
+@lru_cache(maxsize=128)
+def scan_receipt_parts(body_bytes):
+    body = check.decode(body_bytes)
+    check.write("scan", body)
+    check.require(check.encode(body) == body_bytes, "Invalid journal encoding")
+    rows = sorted(body["packages"], key=lambda row: row["package"])
+    return body, b'"packages":' + check.encode(rows)
 
 
 def validate_key(key):
@@ -170,24 +188,33 @@ class Store:
         self.db.execute("CREATE TABLE IF NOT EXISTS initial (payload BLOB NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY, "
                         "payload BLOB NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS checkpoints (sequence INTEGER PRIMARY KEY, "
+                        "payload BLOB NOT NULL)")
         self.state = self.load()
 
     def load(self):
         initial = self.db.execute("SELECT payload FROM initial").fetchone()
         state = State(check.decode(initial[0]) if initial else None)
+        for (block,) in self.db.execute("SELECT payload FROM checkpoints ORDER BY sequence"):
+            for event in journal.unpack(block):
+                state.restore(event)
         for (event,) in self.db.execute("SELECT payload FROM events ORDER BY sequence"):
             state.restore(event)
         return state
 
     def install(self, state):
+        blocks, tail, _ = state.journal.snapshot()
+        if tail:
+            blocks.append(journal.pack(tail))
         with self.lock:
             with self.db:
                 self.db.execute("DELETE FROM initial")
                 self.db.execute("DELETE FROM events")
+                self.db.execute("DELETE FROM checkpoints")
                 self.db.execute("INSERT INTO initial (payload) VALUES (?)",
                                 (check.encode(state.initial),))
-                self.db.executemany("INSERT INTO events (payload) VALUES (?)",
-                                    ((event,) for event in state.events))
+                self.db.executemany("INSERT INTO checkpoints (payload) VALUES (?)",
+                                    ((block,) for block in blocks))
             self.state = state
 
     def request(self, method, path, parts, query, headers, raw):
@@ -231,7 +258,9 @@ class Store:
         try:
             status, answer = execute(state.fleet, action, ident, body)
             response = check.encode(answer)
-            event = check.encode([caller[0], key, path, body, [status, answer]])
+            prefix = check.encode([caller[0], key, path])
+            event = (prefix[:-1] + b"," + body_bytes +
+                     b",[" + str(status).encode() + b"," + response + b"]]")
             with self.db:
                 self.db.execute("INSERT INTO events (payload) VALUES (?)", (event,))
             state.remember(caller, key, path, body_bytes, status, response, event)
@@ -244,15 +273,15 @@ class Store:
     def transfer(self, method, parts, raw):
         if method == "GET" and parts == ["export"]:
             with self.lock:
-                initial, events = self.state.initial, self.state.events.copy()
-            return 200, State.export(initial, events)
+                initial, snapshot = self.state.initial, self.state.journal.snapshot()
+            return 200, journal.document(initial, snapshot)
         if method == "POST" and parts == ["reset"]:
             initial = check.decode(raw)
             check.reset(initial)
             self.install(State(initial))
             return 204, b""
         if method == "POST" and parts == ["import"]:
-            self.install(State.import_document(check.decode(raw)))
+            self.install(State.import_document(raw))
             return 204, b""
         check.missing()
 

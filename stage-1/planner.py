@@ -1,8 +1,8 @@
 """Independent upgrade choices under a single fleet-wide slot cap."""
 
 from bisect import bisect_left
-from heapq import nsmallest
 from itertools import accumulate
+from functools import lru_cache
 
 from validation import fields, require
 
@@ -29,15 +29,17 @@ class PackageChoices:
             self.advisories[aid] = affected, spans, weight
         self.risks = list(accumulate(self.deltas))
         self.ranking = sorted(range(len(numbers)), key=lambda i: (self.risks[i], -i))
-        self.targets = {}
+        self.affected = set(mask for mask, _, _ in self.advisories.values())
         self.options = {}
+        self.profile = lru_cache(maxsize=16)(self.overdue_risks)
+        self.target = lru_cache(maxsize=512)(self.best_index)
 
     def closing(self, current):
         if current not in self.options:
             current_bit = 1 << current
             newer = self.all_versions ^ ((current_bit << 1) - 1)
             closes = 0
-            for affected, _, _ in self.advisories.values():
+            for affected in self.affected:
                 if affected & current_bit:
                     closes |= newer & ~affected
                     if closes == newer:
@@ -47,62 +49,81 @@ class PackageChoices:
 
     def best(self, installed, overdue):
         current = self.indices[installed]
+        gain, target = self.target(current, overdue)
+        return gain, self.versions[target]
+
+    def overdue_risks(self, overdue):
+        deltas = self.deltas.copy()
+        for aid in overdue:
+            _, spans, weight = self.advisories[aid]
+            premium = 4 * weight
+            for left, right in spans:
+                deltas[left] += premium
+                deltas[right] -= premium
+        deltas.pop()
+        return list(accumulate(deltas))
+
+    def best_index(self, current, overdue):
         allowed = self.closing(current)
-        if not allowed:
-            return None
-        key = current, overdue
-        if key not in self.targets:
-            if not overdue:
-                target = next(i for i in self.ranking if allowed & (1 << i))
-                gain = self.risks[current] - self.risks[target]
-            else:
-                deltas = self.deltas.copy()
-                for aid in overdue:
-                    _, spans, weight = self.advisories[aid]
-                    premium = 4 * weight
-                    for left, right in spans:
-                        deltas[left] += premium
-                        deltas[right] -= premium
-                best_risk, target, present_risk = None, None, 0
-                for i, risk in enumerate(accumulate(deltas)):
-                    if i == current:
-                        present_risk = risk
-                    if allowed & (1 << i) and (best_risk is None or risk <= best_risk):
-                        best_risk, target = risk, i
-                gain = present_risk - best_risk
-            self.targets[key] = gain, self.versions[target]
-        return self.targets[key]
+        if not overdue:
+            target = next(i for i in self.ranking if allowed & (1 << i))
+            return self.risks[current] - self.risks[target], target
+        risks = self.profile(overdue)
+        available = allowed.to_bytes((len(risks) + 7) // 8, "little")
+        best_risk, target = None, None
+        for i, risk in enumerate(risks):
+            if available[i >> 3] & (1 << (i & 7)) and (best_risk is None or risk <= best_risk):
+                best_risk, target = risk, i
+        return risks[current] - best_risk, target
 
 
-def eligible_pairs(fleet, day, packages):
-    weekday = day % 7
+def eligible_pairs(fleet, weekday=None):
     for ident in fleet.deployment_ids:
         deployment = fleet.deployments[ident]
-        if weekday not in deployment.settings["windows"]:
+        if weekday is not None and weekday not in deployment.settings["windows"]:
             continue
         for name, opened in deployment.open.items():
-            if name not in packages:
-                packages[name] = PackageChoices(fleet.releases[name], fleet.by_package[name])
-            yield ident, deployment, name, opened, packages[name]
+            if name not in fleet.patch_choices:
+                fleet.patch_choices[name] = PackageChoices(fleet.releases[name], fleet.by_package[name])
+            yield ident, deployment, name, opened, fleet.patch_choices[name]
 
 
 def upgrades(fleet, day, slots):
     if slots == 0:
         return []
 
-    def candidates():
-        for ident, dep, name, opened, choices in eligible_pairs(fleet, day, {}):
+    cached = fleet.patch_rank
+    if cached is None or not cached[0] <= day <= cached[1]:
+        candidates = []
+        valid_through = float("inf")
+        for ident, dep, name, opened, choices in eligible_pairs(fleet):
             installed = dep.packages[name]
             if not choices.closing(choices.indices[installed]):
                 continue
-            overdue = tuple(sorted(aid for aid, (_, due) in opened.items() if day > due))
-            gain, target = choices.best(installed, overdue)
-            yield -gain * dep.settings["criticality"], ident, name, target
+            previous = dep.patch_targets.get(name)
+            if previous is None or previous[0] is not choices or not previous[1] <= day <= previous[2]:
+                overdue = []
+                next_deadline = float("inf")
+                for aid, (_, due) in opened.items():
+                    if day > due:
+                        overdue.append(aid)
+                    elif due < next_deadline:
+                        next_deadline = due
+                gain, target = choices.best(installed, tuple(sorted(overdue)))
+                previous = dep.patch_targets[name] = choices, day, next_deadline, gain, target
+            _, _, next_deadline, gain, target = previous
+            valid_through = min(valid_through, next_deadline)
+            candidates.append((-gain * dep.settings["criticality"], ident, name, target))
+        candidates.sort()
+        by_weekday = [[] for _ in range(7)]
+        for _, ident, name, target in candidates:
+            row = ident, name, target
+            for weekday in fleet.deployments[ident].settings["windows"]:
+                by_weekday[weekday].append(row)
+        cached = fleet.patch_rank = day, valid_through, by_weekday
 
-    # Each pair costs one slot and affects only its own exposures. Keep the
-    # highest net risk reductions, including any newly introduced exposures.
     return [{"deployment_id": ident, "package": name, "version": target}
-            for _, ident, name, target in nsmallest(slots, candidates())]
+            for ident, name, target in cached[2][day % 7][:slots]]
 
 
 def validate_saved(fleet, day, slots, saved):
@@ -122,7 +143,7 @@ def validate_saved(fleet, day, slots, saved):
         require((ident, package) not in selected, "Duplicate stored upgrade")
         selected.add((ident, package))
     if len(saved) < slots:
-        for ident, dep, name, _, choices in eligible_pairs(fleet, day, {}):
+        for ident, dep, name, _, choices in eligible_pairs(fleet, day % 7):
             if (ident, name) not in selected:
                 require(not choices.closing(choices.indices[dep.packages[name]]),
                         "Stored plan has an unfilled actionable slot")
