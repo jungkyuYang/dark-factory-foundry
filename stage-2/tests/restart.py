@@ -25,7 +25,7 @@ def probe(t, seed):
     same(t.call("/freezes",ice,"team0",201,key="ice"),{"freeze":ice})
     same(t.call("/yanks",yank,"feed",key="ban"),{"yank":dict(yank,version="2")})
     same(t.call("/plans",plan,"ops",201,key="first"),{"plan":dict(plan,upgrades=[])})
-    t.call("/yanks",dict(yank,day=1),"feed",409,"already_yanked")
+    t.call("/yanks",dict(yank,day=1),"feed",409,"already_yanked",key="verify-yank")
     same(t.plan(2,5),[])
     rows = t.plan(3,5)
     same(len(rows),1)
