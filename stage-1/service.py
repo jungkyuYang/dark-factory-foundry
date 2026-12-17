@@ -97,12 +97,14 @@ class State:
         self.fleet = Fleet(initial)
         self.retries = {}
         self.journal = journal.Journal()
+        self.scan_receipts = {}
 
     def remember(self, caller, key, path, body_bytes, status, response, event):
         self.retries[(caller, key)] = path, body_bytes, status, response
-        self.journal.append(event)
+        if event is not None:
+            self.journal.append(event)
 
-    def restore(self, event):
+    def restore(self, event, record=True):
         # A scan's canonical request and receipt are already encoded in the row.
         # Validate recurring inventories once and independently check each
         # scan date, deployment, and stored receipt.
@@ -110,7 +112,7 @@ class State:
         if match is not None:
             body_bytes, marker, answer = event[match.end():].partition(b",[200,")
             if marker:
-                self.restore_scan(match, body_bytes, answer, event)
+                self.restore_scan(match, body_bytes, answer, event if record else None)
                 return
         entry = check.decode(event)
         check.require(type(entry) is list and len(entry) == 5, "Invalid journal entry")
@@ -133,50 +135,77 @@ class State:
         computed = execute(self.fleet, action, ident, body, saved_plan)
         check.require(check.encode(computed) == check.encode(result), "Invalid stored response")
         check.require(check.encode(entry) == event, "Invalid journal encoding")
-        self.remember(caller, key, path, check.encode(body), status, check.encode(answer), event)
+        self.remember(caller, key, path, check.encode(body), status, check.encode(answer),
+                      event if record else None)
 
     def restore_scan(self, match, body_bytes, answer, event):
-        key = check.decode(match[1])
+        key_field = match[1]
+        if b"\\" in key_field:
+            key = check.decode(key_field)
+            check.require(check.encode(key) == key_field, "Invalid journal key encoding")
+        else:
+            key = key_field[1:-1].decode("ascii")
         ident = match[2].decode("ascii")
         caller = "scanner", ""
         validate_key(key)
-        check.require(check.encode(key) == match[1] and caller in self.fleet.active_tokens
-                      and (caller, key) not in self.retries, "Invalid journal caller or key")
+        check.require(caller in self.fleet.active_tokens and (caller, key) not in self.retries,
+                      "Invalid journal caller or key")
         self.fleet.deployment(ident, caller)
         body_prefix = SCAN_BODY.match(body_bytes)
         check.require(body_prefix is not None and body_bytes.endswith(b"}"), "Invalid stored scan")
         day = int(body_prefix[1])
         inventory, packages = scan_inventory(body_bytes[body_prefix.end():-1])
         dep = self.fleet.scan(ident, inventory, day)
-        computed = {"deployment": {**dep.settings, "last_scan_day": day, "packages": None}}
-        response = check.encode(computed).replace(b'"packages":null', packages, 1)
+        receipt = self.scan_receipts.get(ident)
+        if receipt is None or receipt[0] is not dep.settings:
+            template = {"deployment": {**dep.settings, "last_scan_day": None, "packages": None}}
+            start, _, end = check.encode(template).partition(b'null,"packages":null')
+            receipt = self.scan_receipts[ident] = dep.settings, start, end
+        _, start, end = receipt
+        response = start + body_prefix[1] + b',"packages":' + packages + end
         check.require(answer == response + b"]]", "Invalid stored scan response")
         self.remember(caller, key, f"/deployments/{ident}/scans", body_bytes, 200, response, event)
 
     @classmethod
     def import_document(cls, payload):
-        initial, events = journal.read(payload)
+        initial, records, packed = journal.read(payload)
         state = cls(initial)
         try:
-            for event in events:
-                state.restore(event)
+            if packed:
+                state.journal.restore_blocks(records, state.restore)
+            else:
+                for event in records:
+                    state.restore(event)
         except check.Refusal:
             check.require(False, "Invalid export journal")
         return state
 
 
-SCAN_RECORD = re.compile(rb'^\["scanner",("(?:[^"\\]|\\.)*"),"/deployments/([A-Za-z0-9_.:-]+)/scans",')
+SCAN_RECORD = re.compile(
+    rb'^\["scanner",("(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\.)*"),"/deployments/([A-Za-z0-9_.:-]+)/scans",')
 SCAN_BODY = re.compile(rb'^\{"day":(0|[1-9][0-9]*),"packages":')
 
 
 @lru_cache(maxsize=1024)
 def scan_inventory(payload):
-    rows = check.decode(payload)
-    check.scan(rows)
-    check.require(check.encode(rows) == payload, "Invalid journal encoding")
-    inventory = {row["package"]: row["version"] for row in rows}
-    sorted_rows = sorted(rows, key=lambda row: row["package"])
-    return inventory, b'"packages":' + check.encode(sorted_rows)
+    if payload == b"[]":
+        return {}, payload
+    check.require(payload.startswith(b"[{") and payload.endswith(b"}]"), "Invalid stored inventory")
+    rows = payload[2:-2].split(b"},{")
+    packages = [scan_package(row) for row in rows]
+    inventory = dict(packages)
+    check.require(len(inventory) == len(rows), "Duplicate stored package")
+    ordered = sorted(zip(inventory, rows))
+    return inventory, b"[{" + b"},{".join(row for _, row in ordered) + b"}]"
+
+
+@lru_cache(maxsize=4096)
+def scan_package(payload):
+    canonical = b"{" + payload + b"}"
+    row = check.decode(canonical)
+    check.scan([row])
+    check.require(check.encode(row) == canonical, "Invalid stored package encoding")
+    return row["package"], row["version"]
 
 
 def validate_key(key):
@@ -199,9 +228,8 @@ class Store:
     def load(self):
         initial = self.db.execute("SELECT payload FROM initial").fetchone()
         state = State(check.decode(initial[0]) if initial else None)
-        for (block,) in self.db.execute("SELECT payload FROM checkpoints ORDER BY sequence"):
-            for event in journal.unpack(block):
-                state.restore(event)
+        blocks = self.db.execute("SELECT payload FROM checkpoints ORDER BY sequence")
+        state.journal.restore_blocks((block for (block,) in blocks), state.restore)
         for (event,) in self.db.execute("SELECT payload FROM events ORDER BY sequence"):
             state.restore(event)
         return state

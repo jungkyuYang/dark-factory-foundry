@@ -38,6 +38,21 @@ class Journal:
     def snapshot(self):
         return self.blocks.copy(), self.tail.copy(), self.size
 
+    def restore_blocks(self, blocks, replay):
+        for block in blocks:
+            events = unpack(block)
+            size = sum(len(event) + 1 for event in events)
+            check.require(len(events) == 1 or size <= BLOCK_BYTES, "Invalid journal block size")
+            if self.tail:
+                check.require(self.tail_size + len(events[0]) + 1 > BLOCK_BYTES,
+                              "Invalid journal block boundary")
+                self.blocks.append(previous_block)
+            for event in events:
+                replay(event, record=False)
+            self.tail, self.tail_size = events, size
+            self.size += size
+            previous_block = block
+
 
 def pack(events):
     return base64.b64encode(zlib.compress(b"\n".join(events), level=1))
@@ -102,13 +117,13 @@ def read(payload):
         check.require(all(type(block) is str for block in entries), "Invalid journal block")
         check.require(hmac.compare_digest(digest, checksum(check.encode(initial), check.encode(entries))),
                       "Invalid export checksum")
-        events = (event for block in entries for event in unpack(block))
+        return initial, (block.encode("ascii") for block in entries), True
     else:
         entries = list(map(check.encode, entries))
         check.require(hmac.compare_digest(digest, checksum(check.encode(initial),
                       b"[" + b",".join(entries) + b"]")), "Invalid export checksum")
         events = iter(entries)
-    return initial, events
+    return initial, events, False
 
 
 def read_legacy(payload, header):
@@ -133,4 +148,4 @@ def read_legacy(payload, header):
         if start < end:
             yield payload[start:end]
 
-    return initial, events()
+    return initial, events(), False
