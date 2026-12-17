@@ -41,6 +41,8 @@ button:hover { background: #235d4e; }
 .notice { margin-bottom: 1rem; padding: 1rem; border-radius: .55rem; background: #e5eee1; }
 .error { display: flex; align-items: center; justify-content: space-between; gap: .75rem; color: #761f1c; background: #fce8e2; }
 .error button { background: #761f1c; border-color: #761f1c; }
+.history { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; margin-bottom: 1rem; }
+.history input { display: block; width: 8rem; margin-top: .25rem; }
 
 .section-header { display: flex; justify-content: space-between; align-items: center; gap: .8rem; }
 h2 { font-size: clamp(1.35rem, 3vw, 1.8rem); letter-spacing: -.04em; }

@@ -10,8 +10,12 @@ const activity = document.querySelector("#activity");
 const fleet = document.querySelector("#fleet");
 const metrics = document.querySelector(".metrics");
 const results = document.querySelector("#results");
+const historyForm = document.querySelector("#history");
+const historyDay = document.querySelector("#history-day");
+const currentDay = document.querySelector("#history-current");
 const summary = ["day", "open_exposures", "overdue", "exploited_open", "risk"];
 let activeToken = "";
+let asOf = "";
 let request;
 let summaryRequest;
 
@@ -20,8 +24,11 @@ async function get(path, token, signal) {
   const header = Array.from(bytes, byte => String.fromCharCode(byte)).join("");
   const response = await fetch(path, {signal, headers: {Authorization: `Bearer ${header}`}});
   if (response.status === 401 || response.status === 403) {
-    throw new Error("Enter a valid ops token to view the fleet.");
+    const failure = new Error("Enter a valid ops token to view the fleet.");
+    failure.authentication = true;
+    throw failure;
   }
+  if (response.status === 422) throw new Error("That day is outside the available history.");
   if (!response.ok) throw new Error("The fleet could not be loaded. Try again.");
   // Preserve exact decimal days and counters on browsers that parse JSON numbers as doubles.
   const raw = await response.text();
@@ -50,7 +57,8 @@ function exposure(row) {
     element("span", state, `${name}-state`, `state ${state}`),
   );
   const info = element("dl", undefined, undefined, "detail");
-  for (const [label, value] of [["Advisory", row.advisory_id], ["Opened on day", row.opened_day]]) {
+  for (const [label, value] of [["Advisory", row.advisory_id], ["Opened on day", row.opened_day],
+    ["Top-level packages", row.via?.join(", ") || "None"]]) {
     const pair = element("div");
     pair.append(element("dt", label), element("dd", value));
     info.append(pair);
@@ -75,7 +83,8 @@ async function load(token, full, refreshing = false) {
     const summaryController = new AbortController();
     summaryRequest = {
       controller: summaryController,
-      response: get("/summary", token, summaryController.signal),
+      response: get(asOf ? `/summary?${new URLSearchParams({as_of: asOf})}` : "/summary",
+        token, summaryController.signal),
     };
   }
   // Filters replace only the exposure read. A refresh still owes its summary.
@@ -90,6 +99,7 @@ async function load(token, full, refreshing = false) {
   try {
     const query = new URLSearchParams({limit: "50"});
     if (filter.value) query.set("ecosystem", filter.value);
+    if (asOf) query.set("as_of", asOf);
     const [overview] = await Promise.all([
       pendingSummary?.response,
       get(`/exposures?${query}`, token, controller.signal).then(data => {
@@ -107,12 +117,19 @@ async function load(token, full, refreshing = false) {
       }
     }
     activeToken = token;
+    historyForm.hidden = false;
+    currentDay.hidden = !asOf;
+    document.querySelector("#day-label").textContent = asOf ? "Historical day" : "Current day";
     fleet.hidden = false;
   } catch (failure) {
     if (request !== controller) return;
     controller.abort();
     pendingSummary?.controller.abort();
     clearFleet();
+    if (failure.authentication) {
+      activeToken = "";
+      historyForm.hidden = true;
+    }
     const message = failure instanceof TypeError && token !== "" ?
       "The fleet could not be loaded. Try again." : failure.message;
     document.querySelector("#error-message").textContent = message;
@@ -128,8 +145,22 @@ async function load(token, full, refreshing = false) {
 
 form.addEventListener("submit", event => {
   event.preventDefault();
+  activeToken = "";
+  asOf = "";
+  historyDay.value = "";
+  historyForm.hidden = true;
   load(field.value, true);
 });
 testId("dashboard-refresh").addEventListener("click", () => load(activeToken, true, true));
-document.querySelector("#retry").addEventListener("click", () => load(field.value, true));
+document.querySelector("#retry").addEventListener("click", () => load(activeToken || field.value, true));
 filter.addEventListener("change", () => load(activeToken, false));
+historyForm.addEventListener("submit", event => {
+  event.preventDefault();
+  asOf = historyDay.value;
+  currentDay.hidden = !asOf;
+  load(activeToken, true, true);
+});
+currentDay.addEventListener("click", () => {
+  asOf = historyDay.value = "";
+  load(activeToken, true, true);
+});

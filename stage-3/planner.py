@@ -1,12 +1,14 @@
 """Rank plain upgrades and allocate shared release slots by fleet risk reduction."""
 
 from bisect import bisect_left
+from collections import defaultdict
 from functools import lru_cache
 from heapq import heappop, heappush
 from itertools import accumulate
 from operator import or_
 from struct import Struct
 
+from dependencies import Model, bits, index
 from validation import require, version
 from versions import order
 
@@ -39,6 +41,17 @@ class PackageChoices:
         self.affected = set(mask for mask, _, _ in self.advisories.values())
         self.options = {}
         self.cohorts = lru_cache(maxsize=64)(self.deadline_cohorts)
+        self.risks = lru_cache(maxsize=64)(self.risk_vector)
+
+    def risk_vector(self, overdue):
+        deltas = self.deltas.copy()
+        for bit in bits(overdue):
+            _, spans, weight = self.contributions[index(bit)]
+            for left, right in spans:
+                deltas[left] += 4 * weight
+                if right < len(deltas):
+                    deltas[right] -= 4 * weight
+        return tuple(accumulate(deltas))
 
     def closing(self, current):
         if current not in self.options:
@@ -113,16 +126,20 @@ class PackageChoices:
             yield (current, overdue), gains
 
 
+def choices_for(fleet, name):
+    if name not in fleet.patch_choices:
+        fleet.patch_choices[name] = PackageChoices(
+            fleet.releases[name], fleet.by_package[name], fleet.yanked[name])
+    return fleet.patch_choices[name]
+
+
 def eligible_pairs(fleet, weekday=None):
     for ident in fleet.deployment_ids:
         deployment = fleet.deployments[ident]
         if weekday is not None and weekday not in deployment.settings["windows"]:
             continue
         for name, opened in deployment.open.items():
-            if name not in fleet.patch_choices:
-                fleet.patch_choices[name] = PackageChoices(
-                    fleet.releases[name], fleet.by_package[name], fleet.yanked[name])
-            yield ident, deployment, name, opened, fleet.patch_choices[name]
+            yield ident, deployment, name, opened, choices_for(fleet, name)
 
 
 def plain_candidates(fleet, day):
@@ -217,7 +234,7 @@ class SharedChoices:
         return sorted(selected)
 
 
-def upgrades(fleet, day, slots):
+def independent_upgrades(fleet, day, slots):
     if slots == 0:
         return []
     plain = iter(plain_candidates(fleet, day))
@@ -265,7 +282,237 @@ def upgrades(fleet, day, slots):
     return result
 
 
-def validate_targets(fleet, day, slots, groups):
+def model_for(fleet, dep):
+    inventory = tuple(sorted(dep.packages.items()))
+    model = fleet.plan_models.get(inventory)
+    if model is None:
+        model = Model(fleet, inventory)
+        if len(fleet.plan_models) >= 512:
+            fleet.plan_models.pop(next(iter(fleet.plan_models)))
+        fleet.plan_models[inventory] = model
+    return model
+
+
+class DayPlanner:
+    """Choose coordinated risk reductions, then exhaust legal extensions."""
+
+    def __init__(self, fleet, day, slots):
+        self.fleet = fleet
+        self.day = day
+        self.room = slots
+        self.selected = defaultdict(dict)
+        self.purchased = set()
+        self.purchased_masks = {}
+        self.models = {}
+        self.closers = {}
+        self.scores = {}
+        self.bundles = {}
+        for ident in fleet.deployment_ids:
+            dep = fleet.deployments[ident]
+            if not dep.open or day % 7 not in dep.settings["windows"] or dep.frozen(day):
+                continue
+            actionable = {}
+            for name, opened in dep.open.items():
+                choices = choices_for(fleet, name)
+                version = order(name[0], dep.packages[name])
+                installed = choices.indices[version]
+                closes = choices.closing(installed)
+                if closes:
+                    actionable[name] = (opened, choices, closes)
+            if not actionable:
+                continue
+            model = model_for(fleet, dep)
+            closers = {}
+            for name, (opened, choices, closes) in sorted(actionable.items()):
+                i = model.positions[name]
+                closes &= model.domains[i]
+                if closes:
+                    closers[i] = closes
+                    self.scores[ident, i] = self.evaluate(dep, name, opened, choices)
+            if closers:
+                self.models[ident] = model
+                self.closers[ident] = closers
+
+    def evaluate(self, dep, name, opened, choices):
+        current, overdue, _ = profile(dep, name, opened, choices, self.day)
+        risks = choices.risks(overdue)
+        return risks[current], risks
+
+    def free(self, model, group):
+        if model.names[group[0]][0] == "plain":
+            return {}
+        return {i: self.purchased_masks[model.names[i]] for i in group
+                if model.names[i] in self.purchased_masks}
+
+    def buy(self, moves):
+        for name, number in moves:
+            if (name, number) not in self.purchased:
+                i = self.fleet.catalog.lookup[name][number]
+                self.purchased_masks[name] = self.purchased_masks.get(name, 0) | (1 << i)
+                self.purchased.add((name, number))
+
+    def gain(self, ident, model, i, target):
+        score = self.scores.get((ident, i))
+        if score is None:
+            dep = self.fleet.deployments[ident]
+            name = model.names[i]
+            score = self.evaluate(dep, name, dep.open.get(name, {}), choices_for(self.fleet, name))
+            self.scores[ident, i] = score
+        current, risks = score
+        return current - risks[target]
+
+    def offers(self):
+        buckets = defaultdict(list)
+        # Bound only discretionary scoring. The final feasibility pass
+        # considers every closing value, including alternatives to these offers.
+        bundle_budget = 160
+        for ident, model in self.models.items():
+            dep = self.fleet.deployments[ident]
+            closing = self.closers[ident]
+            for i in closing:
+                mask = closing[i]
+                _, risks = self.scores[ident, i]
+                direct = sorted((index(b) for b in bits(mask & model.direct[i])),
+                                key=lambda j: (risks[j], -j))
+                offers = [{i: j} for j in direct[:1 if model.names[i][0] == "plain" else 4]]
+                coordinated = mask & ~model.direct[i]
+                cache_key = model, i, coordinated, risks
+                if coordinated and (bundle_budget or cache_key in self.bundles):
+                    if cache_key not in self.bundles:
+                        bundle_budget -= 1
+                        targets = sorted(bits(coordinated), key=lambda b: (risks[index(b)], -b))
+                        self.bundles[cache_key] = model.search(
+                            i, coordinated, {}, {}, self.room, {i: targets}, branch_limit=20)
+                    if self.bundles[cache_key]:
+                        offers.append(self.bundles[cache_key])
+                for offer in offers:
+                    moves = tuple(sorted((model.names[k], model.numbers[k][j])
+                                         for k, j in offer.items()))
+                    gain = sum(self.gain(ident, model, k, j) for k, j in offer.items())
+                    private = model.names[i][0] == "plain"
+                    key = moves, ident if private else ""
+                    buckets[key].append((ident, offer, gain * dep.settings["criticality"]))
+        return buckets
+
+    def choose(self, buckets):
+        queue = []
+        for (moves, private), members in buckets.items():
+            unique = {}
+            for ident, offer, gain in members:
+                unique[ident] = offer, gain
+            # Shared targets benefit from installing on all profitable members.
+            gain = sum(max(0, gain) for _, gain in unique.values())
+            nonnegative = {ident: pair for ident, pair in unique.items() if pair[1] >= 0}
+            if nonnegative:
+                unique = nonnegative
+            else:
+                ident = max(unique, key=lambda ident: (unique[ident][1], ident))
+                gain = unique[ident][1]
+                unique = {ident: unique[ident]}
+            heappush(queue, (-gain / len(moves), -gain, moves, private, unique))
+        while queue:
+            _, _, moves, private, members = heappop(queue)
+            cost = len(moves) if private else sum(move not in self.purchased for move in moves)
+            if cost > self.room:
+                continue
+            applied = False
+            for ident, (offer, _) in members.items():
+                fixed = self.selected[ident]
+                if any(i in fixed and fixed[i] != j for i, j in offer.items()):
+                    continue
+                added = {i: j for i, j in offer.items() if i not in fixed}
+                if not added:
+                    continue
+                model = self.models[ident]
+                if not model.legal(fixed | added):
+                    continue
+                if private:
+                    cost = len(added)
+                self.selected[ident].update(added)
+                applied = True
+            if applied:
+                if not private:
+                    self.buy(moves)
+                self.room -= cost
+
+    def extension(self, ident, i, allowed):
+        model = self.models[ident]
+        fixed = self.selected[ident]
+        group = model.components[i]
+        free = self.free(model, group)
+        relevant = tuple((j, fixed[j]) for j in group if j in fixed)
+        key = i, allowed, relevant, tuple(free.items()), self.room
+        blocked = model.infeasible
+        if key in blocked:
+            return None
+        if not relevant:
+            direct = allowed & model.direct[i]
+            if not self.room:
+                direct &= free.get(i, 0)
+            if direct:
+                return {i: index(direct)}
+        result = model.search(i, allowed, fixed, free, self.room)
+        if result is None and len(blocked) < 128:
+            blocked.add(key)
+        return result
+
+    def saturate(self):
+        # A new shared purchase can make an earlier, previously unaffordable
+        # deployment feasible. A complete unchanged sweep proves Rule 4.
+        while self.room:
+            purchased = len(self.purchased)
+            for ident, closers in self.closers.items():
+                model, fixed = self.models[ident], self.selected[ident]
+                changed = True
+                while changed and self.room:
+                    changed = False
+                    for i, allowed in closers.items():
+                        if i in fixed:
+                            continue
+                        extra = self.extension(ident, i, allowed)
+                        if extra is None:
+                            continue
+                        if model.names[i][0] == "plain":
+                            self.room -= len(extra)
+                        else:
+                            moves = {(model.names[k], model.numbers[k][j]) for k, j in extra.items()}
+                            self.room -= len(moves - self.purchased)
+                            self.buy(moves)
+                        fixed.update(extra)
+                        changed = True
+                        if not self.room:
+                            break
+                if not self.room:
+                    break
+            if len(self.purchased) == purchased:
+                break
+
+    def result(self):
+        # Group identical releases to keep replay compact.
+        groups = defaultdict(list)
+        for ident, selected in self.selected.items():
+            if not selected:
+                continue
+            model = self.models[ident]
+            for i, j in selected.items():
+                groups[model.names[i], model.spellings[i][j]].append(ident)
+        return [{"deployment_id": ident, "ecosystem": kind, "package": name, "version": target}
+                for ((kind, name), target), deployments in sorted(groups.items())
+                for ident in sorted(deployments)]
+
+
+def upgrades(fleet, day, slots):
+    if not slots:
+        return []
+    if not fleet.requirements:
+        return independent_upgrades(fleet, day, slots)
+    plan = DayPlanner(fleet, day, slots)
+    plan.choose(plan.offers())
+    plan.saturate()
+    return plan.result()
+
+
+def validate_targets(fleet, day, slots, groups, prior=False):
     """Validate a stored plan's canonical target groups against live replay state."""
     selected = {}
     charged = set()
@@ -285,10 +532,10 @@ def validate_targets(fleet, day, slots, groups):
                 dep = fleet.deployments.get(ident)
                 require(dep is not None and weekday in dep.settings["windows"] and not dep.frozen(day),
                         "Invalid stored window")
-                installation = selected[ident] = dep, set()
+                installation = selected[ident] = dep, {}
             dep, chosen = installation
             require(package not in chosen, "Duplicate stored upgrade")
-            chosen.add(package)
+            chosen[package] = target
             installed = dep.packages.get(package)
             if installed not in older:
                 require(installed is not None and target > order(package[0], installed),
@@ -298,7 +545,24 @@ def validate_targets(fleet, day, slots, groups):
                 plain_slots += 1
     used = plain_slots + len(charged)
     require(used <= slots, "Invalid stored slot count")
-    if used < slots:
+    if not prior and fleet.requirements:
+        coordinated = DayPlanner(fleet, day, slots - used) if used < slots else None
+        for ident, (dep, chosen) in selected.items():
+            model = model_for(fleet, dep)
+            values = {model.positions[name]: model.lookup[model.positions[name]][target]
+                      for name, target in chosen.items()}
+            require(model.legal(values), "Invalid stored dependency upgrades")
+            if coordinated is not None:
+                coordinated.selected[ident].update(values)
+        if coordinated is not None:
+            if charged:
+                coordinated.buy(charged)
+            for ident, closers in coordinated.closers.items():
+                for i, allowed in closers.items():
+                    if i not in coordinated.selected[ident]:
+                        require(coordinated.extension(ident, i, allowed) is None,
+                                "Stored plan has an unfilled actionable slot")
+    elif used < slots:
         for ident, dep, name, _, choices in eligible_pairs(fleet, weekday):
             if (ident not in selected or name not in selected[ident][1]) and not dep.frozen(day):
                 require(not choices.closing(choices.indices[order(name[0], dep.packages[name])]),

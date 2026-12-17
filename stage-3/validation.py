@@ -136,12 +136,30 @@ def advisory(body):
     ranges = body["ranges"]
     require(type(ranges) is list and 1 <= len(ranges) <= 10, "Invalid ranges")
     for interval in ranges:
-        fields(interval, ("introduced", "fixed"))
-        start, end = interval["introduced"], interval["fixed"]
-        lower = None if start is None else version(kind, start)
-        upper = None if end is None else version(kind, end)
-        require(lower is None or upper is None or lower < upper,
-                "Range must have increasing bounds")
+        bounds(kind, interval)
+
+
+def bounds(kind, interval):
+    fields(interval, ("introduced", "fixed"))
+    start, end = interval["introduced"], interval["fixed"]
+    lower = None if start is None else version(kind, start)
+    upper = None if end is None else version(kind, end)
+    require(lower is None or upper is None or lower < upper,
+            "Range must have increasing bounds")
+
+
+def requirements(body):
+    needs = body.get("requires", [])
+    require(type(needs) is list and len(needs) <= 10, "Invalid requirements")
+    seen = {body["package"]}
+    kind = package_key(body)[0]
+    for row in needs:
+        fields(row, ("package", "range"))
+        name = row["package"]
+        text(PACKAGE, name, "package")
+        require(name not in seen, "Duplicate or self requirement")
+        seen.add(name)
+        bounds(kind, row["range"])
 
 
 def scan(packages):
@@ -158,9 +176,12 @@ def scan(packages):
 
 def write(action, body):
     if action in ("release", "yank"):
-        fields(body, ("day", "package", "version"), ("ecosystem",))
+        fields(body, ("day", "package", "version"),
+               ("ecosystem", "requires") if action == "release" else ("ecosystem",))
         text(PACKAGE, body["package"], "package")
         version(ecosystem(package_key(body)[0]), body["version"])
+        if action == "release":
+            requirements(body)
     elif action == "publish":
         fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"),
                ("ecosystem",))

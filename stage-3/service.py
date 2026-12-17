@@ -1,4 +1,4 @@
-"""HTTP API and transactional journal for Exposure Stage 2."""
+"""HTTP API and transactional journal for Exposure Stage 3."""
 
 import os
 import re
@@ -63,10 +63,6 @@ def resolve(method, parts, caller, fleet):
 
 
 def read(fleet, action, ident, caller, query):
-    if action == "summary":
-        return fleet.summary()
-    if action == "deployment":
-        return {"deployment": fleet.deployments[ident].view()}
     if action == "advisory":
         return {"advisory": fleet.advisories[ident].view}
 
@@ -75,15 +71,22 @@ def read(fleet, action, ident, caller, query):
     except ValueError:
         check.require(False, "Malformed query")
     options = dict(pairs)
+    allowed = {"as_of"}
+    if action == "exposures":
+        allowed.update(("deployment_id", "limit", "after", "ecosystem"))
     check.require(len(pairs) == len(options)
-                  and options.keys() <= {"deployment_id", "limit", "after", "ecosystem"},
+                  and options.keys() <= allowed,
                   "Unexpected query parameters")
+    if action == "summary":
+        return fleet.summary(read_day(fleet, options))
+    if action == "deployment":
+        return {"deployment": fleet.deployments[ident].view(read_day(fleet, options))}
     deployment = options.get("deployment_id")
     if deployment is not None:
         fleet.deployment(deployment, caller)
     limit = options.get("limit", "100")
     check.require(re.fullmatch(r"[0-9]+", limit) is not None, "Invalid limit")
-    limit = int(limit)
+    limit = decimal(limit, "limit")
     check.integer(limit, "limit", 1, 500)
     after = "", ""
     if "after" in options:
@@ -91,7 +94,23 @@ def read(fleet, action, ident, caller, query):
         check.require(len(after) == 2 and all(check.matches(check.IDENTIFIER, el) for el in after),
                       "Invalid exposure cursor")
     ecosystem = check.ecosystem(options["ecosystem"]) if "ecosystem" in options else None
-    return fleet.exposures(caller, deployment, limit, after, ecosystem)
+    return fleet.exposures(caller, deployment, limit, after, ecosystem, read_day(fleet, options))
+
+
+def decimal(value, field):
+    try:
+        return int(value)
+    except ValueError:
+        check.require(False, f"Invalid {field}")
+
+
+def read_day(fleet, options):
+    if "as_of" in options:
+        value = options["as_of"]
+        check.require(re.fullmatch(r"[0-9]+", value) is not None, "Invalid as_of")
+        day = decimal(value, "as_of")
+        check.integer(day, "as_of", fleet.history_floor, fleet.day)
+        return day
 
 
 def execute(fleet, action, ident, body, caller, saved_plan=None):
@@ -125,19 +144,25 @@ def stored_key(field):
 
 
 class State:
-    def __init__(self, initial):
+    def __init__(self, initial, migration=None):
         self.initial = initial
         self.fleet = Fleet(initial)
         self.retries = {}
         self.journal = journal.Journal()
         self.scan_receipts = {}
+        self.migration = migration or {"floor": 0, "events": 0}
+        self.fleet.history_floor = self.migration["floor"]
+        self.events = 0
 
     def remember(self, caller, key, path, body_bytes, status, response, event):
         self.retries[(caller, key)] = path, body_bytes, status, response
         if event is not None:
             self.journal.append(event)
+        self.events += 1
 
-    def restore(self, event, record=True, legacy_only=False):
+    def restore(self, event, record=True, origin=None):
+        prior = origin is not None or self.events < self.migration["events"]
+        legacy_only = origin in journal.LEGACY
         # A scan's canonical request and receipt are already encoded in the row.
         # Validate recurring inventories once and independently check each
         # scan date, deployment, and stored receipt.
@@ -152,7 +177,7 @@ class State:
         if plan is not None:
             check.require(not legacy_only or plan["legacy"] is not None,
                           "Invalid Stage 1 journal caller")
-            self.restore_plan(plan, event, record)
+            self.restore_plan(plan, event, record, prior)
             return
         entry = check.decode(event)
         check.require(type(entry) is list and len(entry) == 5, "Invalid journal entry")
@@ -173,6 +198,7 @@ class State:
                       and path.startswith("/"), "Invalid journal caller or key")
         action, ident = resolve("POST", path[1:].split("/"), caller, self.fleet)
         check.write(action, body)
+        check.require(not prior or "requires" not in body, "Invalid prior-stage requirements")
         if legacy:
             check.require(action not in ("freeze", "yank") and "ecosystem" not in body,
                           "Invalid Stage 1 journal action")
@@ -185,6 +211,8 @@ class State:
         computed_status, computed_answer = execute(self.fleet, action, ident, body, caller)
         check.require(computed_status == status, "Invalid stored response status")
         response = check.encode(answer)
+        if prior and action == "release" and computed_status == 201:
+            computed_answer["release"].pop("requires")
         computed = legacy_response(computed_answer) if legacy else computed_answer
         check.require(check.encode(computed) == response, "Invalid stored response")
         body_bytes = check.encode(body)
@@ -218,7 +246,7 @@ class State:
         check.require(answer == response + b"]]", "Invalid stored scan response")
         self.remember(caller, key, f"/deployments/{ident}/scans", body_bytes, 200, response, event)
 
-    def restore_plan(self, match, event, record):
+    def restore_plan(self, match, event, record, prior):
         key = stored_key(match["key"])
         caller = "ops", ""
         check.require(caller in self.fleet.active_tokens and (caller, key) not in self.retries,
@@ -227,7 +255,7 @@ class State:
         check.integer(slots, "slots", 0, 1000)
         check.require(event.endswith(b"}}]]"), "Invalid stored plan ending")
         options = plan_groups(event[match.end():-4], match["legacy"] is not None)
-        planner.validate_targets(self.fleet, day, slots, options)
+        planner.validate_targets(self.fleet, day, slots, options, prior=prior)
         # Replaying the day and reserving its plan does not need decoded response rows.
         self.fleet.write("plan", None, {"day": day, "slots": slots}, saved_plan=())
         response = event[match.start("response"):-2]
@@ -235,18 +263,24 @@ class State:
 
     @classmethod
     def import_document(cls, payload):
-        initial, records, format_name = journal.read(payload)
-        state = cls(initial)
-        replay = partial(state.restore, legacy_only=format_name in
-                         (journal.LEGACY_TEXT, journal.LEGACY_PACKED))
+        initial, records, format_name, migration = journal.read(payload)
+        state = cls(initial, migration)
+        prior = format_name in (*journal.LEGACY, *journal.STAGE2)
+        replay = partial(state.restore, origin=format_name if prior else None)
         try:
-            if format_name in (journal.PACKED, journal.LEGACY_PACKED):
+            if format_name in journal.COMPRESSED:
                 state.journal.restore_blocks(records, replay)
             else:
                 for event in records:
                     replay(event)
         except check.Refusal:
             check.require(False, "Invalid export journal")
+        if prior:
+            floor = state.fleet.day if format_name in journal.STAGE2 else 0
+            state.migration = {"floor": floor, "events": state.events}
+            state.fleet.history_floor = floor
+        check.require(state.migration["events"] <= state.events
+                      and state.fleet.history_floor <= state.fleet.day, "Invalid migration metadata")
         return state
 
 
@@ -333,11 +367,14 @@ class Store:
                         "payload BLOB NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS checkpoints (sequence INTEGER PRIMARY KEY, "
                         "payload BLOB NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS migration (payload BLOB NOT NULL)")
         self.state = self.load()
 
     def load(self):
         initial = self.db.execute("SELECT payload FROM initial").fetchone()
-        state = State(check.decode(initial[0]) if initial else None)
+        migration = self.db.execute("SELECT payload FROM migration").fetchone()
+        state = State(check.decode(initial[0]) if initial else None,
+                      check.decode(migration[0]) if migration else None)
         blocks = self.db.execute("SELECT payload FROM checkpoints ORDER BY sequence")
         state.journal.restore_blocks((block for (block,) in blocks), state.restore)
         for (event,) in self.db.execute("SELECT payload FROM events ORDER BY sequence"):
@@ -353,6 +390,9 @@ class Store:
                 self.db.execute("DELETE FROM initial")
                 self.db.execute("DELETE FROM events")
                 self.db.execute("DELETE FROM checkpoints")
+                self.db.execute("DELETE FROM migration")
+                self.db.execute("INSERT INTO migration (payload) VALUES (?)",
+                                (check.encode(state.migration),))
                 self.db.execute("INSERT INTO initial (payload) VALUES (?)",
                                 (check.encode(state.initial),))
                 self.db.executemany("INSERT INTO checkpoints (payload) VALUES (?)",
@@ -413,8 +453,9 @@ class Store:
     def transfer(self, method, parts, raw):
         if method == "GET" and parts == ["export"]:
             with self.lock:
-                initial, snapshot = self.state.initial, self.state.journal.snapshot()
-            return 200, journal.document(initial, snapshot)
+                state = self.state
+                initial, snapshot, migration = state.initial, state.journal.snapshot(), state.migration
+            return 200, journal.document(initial, snapshot, migration)
         if method == "POST" and parts == ["reset"]:
             initial = check.decode(raw)
             check.reset(initial)

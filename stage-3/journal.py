@@ -14,8 +14,13 @@ BLOCK_BYTES = 1024 * 1024
 TEXT_BYTES = 4 * BLOCK_BYTES
 LEGACY_TEXT = "exposure-stage-1-journal"
 LEGACY_PACKED = "exposure-stage-1-journal-zlib"
-TEXT = "exposure-stage-2-journal"
-PACKED = "exposure-stage-2-journal-zlib"
+STAGE2_TEXT = "exposure-stage-2-journal"
+STAGE2_PACKED = "exposure-stage-2-journal-zlib"
+TEXT = "exposure-stage-3-journal"
+PACKED = "exposure-stage-3-journal-zlib"
+LEGACY = (LEGACY_TEXT, LEGACY_PACKED)
+STAGE2 = (STAGE2_TEXT, STAGE2_PACKED)
+COMPRESSED = (PACKED, LEGACY_PACKED, STAGE2_PACKED)
 LEGACY_HEADER = re.compile(rb'^\{"format":"exposure-stage-1-journal","sha256":"([0-9a-f]{64})","initial":')
 EVENT_BOUNDARY = re.compile(rb'\],(?=\["(?:feed|scanner|ops)",)')
 
@@ -75,7 +80,7 @@ def unpack(block):
         check.require(False, "Invalid compressed journal")
 
 
-def document(initial, snapshot):
+def document(initial, snapshot, migration):
     blocks, tail, size = snapshot
     if size > TEXT_BYTES:
         if tail:
@@ -87,15 +92,20 @@ def document(initial, snapshot):
         journal = b"[" + b",".join(events + tail) + b"]"
         format_name = TEXT
     initial_bytes = check.encode(initial)
-    digest = checksum(initial_bytes, journal).encode()
+    meta = check.encode(migration)
+    digest = checksum(initial_bytes, journal, meta).encode()
     return (b'{"format":"' + format_name.encode() + b'","sha256":"' + digest +
-            b'","initial":' + initial_bytes + b',"journal":' + journal + b"}")
+            b'","initial":' + initial_bytes + b',"migration":' + meta +
+            b',"journal":' + journal + b"}")
 
 
-def checksum(initial, journal):
+def checksum(initial, journal, meta=None):
     digest = hashlib.sha256(initial)
     digest.update(b"\n")
     digest.update(journal)
+    if meta is not None:
+        digest.update(b"\n")
+        digest.update(meta)
     return digest.hexdigest()
 
 
@@ -107,25 +117,34 @@ def read(payload):
         if header is not None:
             return read_legacy(payload, header)
     document = check.decode(payload)
-    check.fields(document, ("format", "sha256", "initial", "journal"))
+    check.fields(document, ("format", "sha256", "initial", "journal"), ("migration",))
     format_name, digest, initial, entries = (document[k] for k in
                                              ("format", "sha256", "initial", "journal"))
-    check.require(format_name in (TEXT, PACKED, LEGACY_TEXT, LEGACY_PACKED) and type(digest) is str
+    check.require(format_name in (TEXT, PACKED, *LEGACY, *STAGE2) and type(digest) is str
                   and re.fullmatch(r"[0-9a-f]{64}", digest)
                   and type(entries) is list, "Invalid export format")
     if initial is not None:
         check.reset(initial)
-    if format_name in (PACKED, LEGACY_PACKED):
+    migration = document.get("migration")
+    if format_name in (TEXT, PACKED):
+        check.fields(migration, ("floor", "events"))
+        check.integer(migration["floor"], "history floor", 0)
+        check.integer(migration["events"], "prior journal length", 0)
+        meta = check.encode(migration)
+    else:
+        check.require("migration" not in document, "Unexpected migration metadata")
+        meta = None
+    if format_name in COMPRESSED:
         check.require(all(type(block) is str for block in entries), "Invalid journal block")
-        check.require(hmac.compare_digest(digest, checksum(check.encode(initial), check.encode(entries))),
+        check.require(hmac.compare_digest(digest, checksum(check.encode(initial), check.encode(entries), meta)),
                       "Invalid export checksum")
-        return initial, (block.encode("ascii") for block in entries), format_name
+        return initial, (block.encode("ascii") for block in entries), format_name, migration
     else:
         entries = list(map(check.encode, entries))
         check.require(hmac.compare_digest(digest, checksum(check.encode(initial),
-                      b"[" + b",".join(entries) + b"]")), "Invalid export checksum")
+                      b"[" + b",".join(entries) + b"]", meta)), "Invalid export checksum")
         events = iter(entries)
-    return initial, events, format_name
+    return initial, events, format_name, migration
 
 
 def read_legacy(payload, header):
@@ -150,4 +169,4 @@ def read_legacy(payload, header):
         if start < end:
             yield payload[start:end]
 
-    return initial, events(), LEGACY_TEXT
+    return initial, events(), LEGACY_TEXT, None
