@@ -8,10 +8,12 @@ const rows = testId("exposures");
 const error = testId("dashboard-error");
 const activity = document.querySelector("#activity");
 const fleet = document.querySelector("#fleet");
+const metrics = document.querySelector(".metrics");
 const results = document.querySelector("#results");
 const summary = ["day", "open_exposures", "overdue", "exploited_open", "risk"];
 let activeToken = "";
 let request;
+let summaryRequest;
 
 async function get(path, token, signal) {
   const bytes = new TextEncoder().encode(token);
@@ -68,18 +70,35 @@ async function load(token, full, refreshing = false) {
   request?.abort();
   const controller = new AbortController();
   request = controller;
+  if (full) {
+    summaryRequest?.controller.abort();
+    const summaryController = new AbortController();
+    summaryRequest = {
+      controller: summaryController,
+      response: get("/summary", token, summaryController.signal),
+    };
+  }
+  // Filters replace only the exposure read. A refresh still owes its summary.
+  const pendingSummary = summaryRequest;
   error.hidden = true;
   if (full && !refreshing) clearFleet();
   results.textContent = "Loading exposures…";
   rows.replaceChildren();
-  activity.hidden = !full;
-  if (full) activity.textContent = "Loading fleet…";
+  activity.hidden = !pendingSummary;
+  metrics.hidden = Boolean(pendingSummary);
+  if (pendingSummary) activity.textContent = "Loading fleet…";
   try {
     const query = new URLSearchParams({limit: "50"});
     if (filter.value) query.set("ecosystem", filter.value);
-    const [overview, data] = await Promise.all([
-      full ? get("/summary", token, controller.signal) : null,
-      get(`/exposures?${query}`, token, controller.signal),
+    const [overview] = await Promise.all([
+      pendingSummary?.response,
+      get(`/exposures?${query}`, token, controller.signal).then(data => {
+        if (request !== controller) return;
+        rows.replaceChildren(...data.exposures.map(exposure));
+        const count = data.exposures.length;
+        results.textContent = count ? `Showing ${count}${data.has_more ? "+" : ""} exposures` :
+          "No open exposures for this view.";
+      }),
     ]);
     if (request !== controller) return;
     if (overview) {
@@ -87,21 +106,23 @@ async function load(token, full, refreshing = false) {
         testId(`summary-${key.replaceAll("_", "-")}`).textContent = overview[key];
       }
     }
-    rows.replaceChildren(...data.exposures.map(exposure));
-    const count = data.exposures.length;
-    results.textContent = count ? `Showing ${count}${data.has_more ? "+" : ""} exposures` :
-      "No open exposures for this view.";
     activeToken = token;
     fleet.hidden = false;
   } catch (failure) {
     if (request !== controller) return;
+    controller.abort();
+    pendingSummary?.controller.abort();
     clearFleet();
     const message = failure instanceof TypeError && token !== "" ?
       "The fleet could not be loaded. Try again." : failure.message;
     document.querySelector("#error-message").textContent = message;
     error.hidden = false;
   } finally {
-    if (request === controller) activity.hidden = true;
+    if (request === controller) {
+      summaryRequest = undefined;
+      activity.hidden = true;
+      metrics.hidden = false;
+    }
   }
 }
 

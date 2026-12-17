@@ -6,7 +6,8 @@ import socket
 import sqlite3
 import sys
 import threading
-from functools import lru_cache
+from functools import lru_cache, partial
+from itertools import groupby
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -108,6 +109,21 @@ def legacy_response(value):
     return value
 
 
+def encode_event(owner, key, path, body, status, response):
+    prefix = check.encode([owner, key, path])
+    return prefix[:-1] + b"," + body + b",[" + str(status).encode() + b"," + response + b"]]"
+
+
+def stored_key(field):
+    if b"\\" in field:
+        key = check.decode(field)
+        check.require(check.encode(key) == field, "Invalid journal key encoding")
+    else:
+        key = field[1:-1].decode("ascii")
+    validate_key(key)
+    return key
+
+
 class State:
     def __init__(self, initial):
         self.initial = initial
@@ -121,20 +137,28 @@ class State:
         if event is not None:
             self.journal.append(event)
 
-    def restore(self, event, record=True):
+    def restore(self, event, record=True, legacy_only=False):
         # A scan's canonical request and receipt are already encoded in the row.
         # Validate recurring inventories once and independently check each
         # scan date, deployment, and stored receipt.
         match = SCAN_RECORD.match(event)
         if match is not None:
+            check.require(not legacy_only or match[1] is not None, "Invalid Stage 1 journal caller")
             body_bytes, marker, answer = event[match.end():].partition(b",[200,")
             if marker:
                 self.restore_scan(match, body_bytes, answer, event if record else None)
                 return
+        plan = PLAN_RECORD.match(event)
+        if plan is not None:
+            check.require(not legacy_only or plan["legacy"] is not None,
+                          "Invalid Stage 1 journal caller")
+            self.restore_plan(plan, event, record)
+            return
         entry = check.decode(event)
         check.require(type(entry) is list and len(entry) == 5, "Invalid journal entry")
         owner, key, path, body, result = entry
         legacy = isinstance(owner, str)
+        check.require(not legacy_only or legacy, "Invalid Stage 1 journal caller")
         if legacy:
             check.require(owner in ("ops", "feed", "scanner"), "Invalid journal caller")
             caller = owner, ""
@@ -156,30 +180,23 @@ class State:
                 check.require(all("ecosystem" not in row for row in body["packages"]),
                               "Invalid Stage 1 scan")
         status, answer = result
-        saved_plan = None
-        if action == "plan" and status == 201:
-            check.fields(answer, ("plan",))
-            check.fields(answer["plan"], ("day", "slots", "upgrades"))
-            saved_plan = planner.validate_saved(self.fleet, body["day"], body["slots"],
-                                                answer["plan"]["upgrades"], legacy)
-        computed_status, computed_answer = execute(self.fleet, action, ident, body, caller,
-                                                   saved_plan)
-        computed = computed_status, legacy_response(computed_answer) if legacy else computed_answer
-        check.require(check.encode(computed) == check.encode(result), "Invalid stored response")
-        check.require(check.encode(entry) == event, "Invalid journal encoding")
-        self.remember(caller, key, path, check.encode(body), status, check.encode(answer),
-                      event if record else None)
+        check.require(type(status) is int, "Invalid journal response status")
+        check.require(action != "plan" or status != 201, "Invalid stored plan encoding")
+        computed_status, computed_answer = execute(self.fleet, action, ident, body, caller)
+        check.require(computed_status == status, "Invalid stored response status")
+        response = check.encode(answer)
+        computed = legacy_response(computed_answer) if legacy else computed_answer
+        check.require(check.encode(computed) == response, "Invalid stored response")
+        body_bytes = check.encode(body)
+        check.require(encode_event(owner, key, path, body_bytes, status, response) == event,
+                      "Invalid journal encoding")
+        self.remember(caller, key, path, body_bytes, status, response, event if record else None)
 
     def restore_scan(self, match, body_bytes, answer, event):
         legacy, key_field, deployment = match.groups()
-        if b"\\" in key_field:
-            key = check.decode(key_field)
-            check.require(check.encode(key) == key_field, "Invalid journal key encoding")
-        else:
-            key = key_field[1:-1].decode("ascii")
+        key = stored_key(key_field)
         ident = deployment.decode("ascii")
         caller = "scanner", ""
-        validate_key(key)
         check.require(caller in self.fleet.active_tokens and (caller, key) not in self.retries,
                       "Invalid journal caller or key")
         self.fleet.deployment(ident, caller)
@@ -201,25 +218,78 @@ class State:
         check.require(answer == response + b"]]", "Invalid stored scan response")
         self.remember(caller, key, f"/deployments/{ident}/scans", body_bytes, 200, response, event)
 
+    def restore_plan(self, match, event, record):
+        key = stored_key(match["key"])
+        caller = "ops", ""
+        check.require(caller in self.fleet.active_tokens and (caller, key) not in self.retries,
+                      "Invalid journal caller or key")
+        day, slots = int(match["day"]), int(match["slots"])
+        check.integer(slots, "slots", 0, 1000)
+        check.require(event.endswith(b"}}]]"), "Invalid stored plan ending")
+        options = plan_groups(event[match.end():-4], match["legacy"] is not None)
+        planner.validate_targets(self.fleet, day, slots, options)
+        # Replaying the day and reserving its plan does not need decoded response rows.
+        self.fleet.write("plan", None, {"day": day, "slots": slots}, saved_plan=())
+        response = event[match.start("response"):-2]
+        self.remember(caller, key, "/plans", match["body"], 201, response, event if record else None)
+
     @classmethod
     def import_document(cls, payload):
-        initial, records, packed = journal.read(payload)
+        initial, records, format_name = journal.read(payload)
         state = cls(initial)
+        replay = partial(state.restore, legacy_only=format_name in
+                         (journal.LEGACY_TEXT, journal.LEGACY_PACKED))
         try:
-            if packed:
-                state.journal.restore_blocks(records, state.restore)
+            if format_name in (journal.PACKED, journal.LEGACY_PACKED):
+                state.journal.restore_blocks(records, replay)
             else:
                 for event in records:
-                    state.restore(event)
+                    replay(event)
         except check.Refusal:
             check.require(False, "Invalid export journal")
         return state
 
 
+JOURNAL_STRING = rb'"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\.)*"'
 SCAN_RECORD = re.compile(
     rb'^\[(?:("scanner")|\["scanner",""\]),'
-    rb'("(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\.)*"),"/deployments/([A-Za-z0-9_.:-]+)/scans",')
+    rb'(' + JOURNAL_STRING + rb'),"/deployments/([A-Za-z0-9_.:-]+)/scans",')
 SCAN_BODY = re.compile(rb'^\{"day":(0|[1-9][0-9]*),"packages":')
+PLAN_RECORD = re.compile(
+    rb'^\[(?:(?P<legacy>"ops")|\["ops",""\]),(?P<key>' + JOURNAL_STRING + rb'),"/plans",'
+    rb'(?P<body>\{"day":(?P<day>0|[1-9][0-9]*),"slots":(?P<slots>0|[1-9][0-9]{0,3})\}),'
+    rb'\[201,(?P<response>\{)"plan":\{"day":(?P=day),"slots":(?P=slots),"upgrades":')
+PLAN_DEPLOYMENT = re.compile(rb'"deployment_id":"([A-Za-z0-9_.:-]{1,64})","')
+PLAN_TARGET = re.compile(rb'(?:ecosystem":"(plain|wren|heron|crane)",")?'
+                         rb'package":"([a-z0-9][a-z0-9-]{0,63})",'
+                         rb'"version":"([0-9A-Za-z.!~+:-]{1,64})"')
+
+
+@lru_cache(maxsize=1024)
+def plan_deployment(field):
+    match = PLAN_DEPLOYMENT.fullmatch(field)
+    check.require(match is not None, "Invalid stored deployment")
+    return match[1].decode("ascii")
+
+
+@lru_cache(maxsize=4096)
+def plan_target(tail, legacy):
+    match = PLAN_TARGET.fullmatch(tail)
+    check.require(match is not None and (match[1] is None) == legacy, "Invalid stored target")
+    kind, package, version = match.groups()
+    return ((kind or b"plain").decode("ascii"), package.decode("ascii")), version.decode("ascii")
+
+
+def plan_groups(payload, legacy):
+    if payload == b"[]":
+        return
+    check.require(payload.startswith(b"[{") and payload.endswith(b"}]"), "Invalid stored upgrades")
+    # Names and versions cannot contain quotes or braces. Split canonical rows
+    # and validate their shared target once per run of identical upgrades.
+    deployments_and_targets = (row.partition(b'","') for row in payload[2:-2].split(b"},{"))
+    for tail, members in groupby(deployments_and_targets, key=lambda row: row[2]):
+        package, spelling = plan_target(tail, legacy)
+        yield package, spelling, (plan_deployment(ident + sep) for ident, sep, _ in members)
 
 
 @lru_cache(maxsize=1024)
@@ -330,9 +400,7 @@ class Store:
         try:
             status, answer = execute(state.fleet, action, ident, body, caller)
             response = check.encode(answer)
-            prefix = check.encode([caller, key, path])
-            event = (prefix[:-1] + b"," + body_bytes +
-                     b",[" + str(status).encode() + b"," + response + b"]]")
+            event = encode_event(caller, key, path, body_bytes, status, response)
             with self.db:
                 self.db.execute("INSERT INTO events (payload) VALUES (?)", (event,))
             state.remember(caller, key, path, body_bytes, status, response, event)

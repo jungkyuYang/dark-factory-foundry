@@ -132,6 +132,7 @@ class Fleet:
         self.used_tokens = set()
         self.coverage = defaultdict(dict)
         self.coverage_sets = defaultdict(dict)
+        self.verified_inventory = None
         self.totals = ExposureTotals()
         self.patch_choices = {}
         self.patch_rank = None
@@ -171,37 +172,44 @@ class Fleet:
         if day < self.day:
             conflict("stale_time", "Day precedes the latest accepted day")
         dep = self.deployments[ident]
-        for name, version in inventory.items():
-            if order(name[0], version) not in self.releases.get(name, ()):
-                conflict("unknown_release", "Scanned package version is not released")
+        # Journal replay shares an immutable inventory across deployments.
+        # Version existence stays true for the lifetime of this fleet.
+        if inventory is not self.verified_inventory:
+            for name, version in inventory.items():
+                if order(name[0], version) not in self.releases.get(name, ()):
+                    conflict("unknown_release", "Scanned package version is not released")
+            self.verified_inventory = inventory
+        criticality = dep.settings["criticality"]
         opened = {}
         for name, version in inventory.items():
             installed = dep.packages.get(name)
+            previous = dep.open.get(name)
             if installed == version:
-                if name in dep.open:
-                    opened[name] = dep.open[name]
+                if previous:
+                    opened[name] = previous
                 continue
             coverage = self.covering(name, version)
             if installed is not None and coverage is self.covering(name, installed):
-                if name in dep.open:
-                    opened[name] = dep.open[name]
+                if previous:
+                    opened[name] = previous
                 continue
-            previous = dep.open.get(name, {})
-            exposures = {aid: previous.get(aid, (day, day + interval))
-                         for aid, interval in coverage}
+            exposures = {}
+            for aid, interval in coverage:
+                dates = previous.get(aid) if previous else None
+                if dates is None:
+                    dates = day, day + interval
+                    self.exposure_delta(aid, dates[1], criticality, 1)
+                exposures[aid] = dates
             if exposures:
                 opened[name] = exposures
-        criticality = dep.settings["criticality"]
+            if previous:
+                for aid, (_, due) in previous.items():
+                    if aid not in exposures:
+                        self.exposure_delta(aid, due, criticality, -1)
         for name, previous in dep.open.items():
-            current = opened.get(name, {})
-            if previous is not current:
-                for aid in previous.keys() - current.keys():
-                    self.exposure_delta(aid, previous[aid][1], criticality, -1)
-        for name, current in opened.items():
-            previous = dep.open.get(name, {})
-            if previous is not current:
-                for aid in current.keys() - previous.keys():
-                    self.exposure_delta(aid, current[aid][1], criticality, 1)
+            if name not in inventory:
+                for aid, (_, due) in previous.items():
+                    self.exposure_delta(aid, due, criticality, -1)
         dep.open = opened
         dep.patch_targets = {name: target for name, target in dep.patch_targets.items()
                              if dep.packages.get(name) == inventory.get(name) and name in opened}

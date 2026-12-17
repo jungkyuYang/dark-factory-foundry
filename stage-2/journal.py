@@ -119,13 +119,13 @@ def read(payload):
         check.require(all(type(block) is str for block in entries), "Invalid journal block")
         check.require(hmac.compare_digest(digest, checksum(check.encode(initial), check.encode(entries))),
                       "Invalid export checksum")
-        return initial, (block.encode("ascii") for block in entries), True
+        return initial, (block.encode("ascii") for block in entries), format_name
     else:
         entries = list(map(check.encode, entries))
         check.require(hmac.compare_digest(digest, checksum(check.encode(initial),
                       b"[" + b",".join(entries) + b"]")), "Invalid export checksum")
         events = iter(entries)
-    return initial, events, False
+    return initial, events, format_name
 
 
 def read_legacy(payload, header):
@@ -150,4 +150,4 @@ def read_legacy(payload, header):
         if start < end:
             yield payload[start:end]
 
-    return initial, events(), False
+    return initial, events(), LEGACY_TEXT

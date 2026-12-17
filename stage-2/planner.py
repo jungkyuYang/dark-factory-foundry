@@ -7,8 +7,8 @@ from itertools import accumulate
 from operator import or_
 from struct import Struct
 
-from validation import fields, package_key, require, version
-from versions import ECOSYSTEMS, order
+from validation import require, version
+from versions import order
 
 
 class PackageChoices:
@@ -265,38 +265,41 @@ def upgrades(fleet, day, slots):
     return result
 
 
-def validate_saved(fleet, day, slots, saved, legacy=False):
-    require(type(saved) is list, "Invalid stored upgrades")
-    selected = set()
+def validate_targets(fleet, day, slots, groups):
+    """Validate a stored plan's canonical target groups against live replay state."""
+    selected = {}
     charged = set()
     plain_slots = 0
-    for upgrade in saved:
-        fields(upgrade, ("deployment_id", "package", "version") if legacy else
-               ("deployment_id", "ecosystem", "package", "version"))
-        ident = upgrade["deployment_id"]
-        package = package_key(upgrade)
-        require(type(ident) is str and type(package[1]) is str and package[0] in ECOSYSTEMS,
-                "Invalid stored upgrade")
-        dep = fleet.deployments.get(ident)
-        require(dep is not None and day % 7 in dep.settings["windows"] and not dep.frozen(day),
-                "Invalid stored window")
-        release = fleet.releases.get(package, {})
-        installed = dep.packages.get(package)
-        target = version(package[0], upgrade["version"])
-        require(installed is not None and target in release and target not in fleet.yanked[package]
-                and target > order(package[0], installed),
+    weekday = day % 7
+    for package, spelling, deployments in groups:
+        target = version(package[0], spelling)
+        require(target in fleet.releases.get(package, ()) and target not in fleet.yanked[package],
                 "Invalid stored target")
-        require((ident, package) not in selected, "Duplicate stored upgrade")
-        selected.add((ident, package))
-        if package[0] == "plain":
-            plain_slots += 1
-        else:
+        plain = package[0] == "plain"
+        if not plain:
             charged.add((package, target))
+        older = set()
+        for ident in deployments:
+            installation = selected.get(ident)
+            if installation is None:
+                dep = fleet.deployments.get(ident)
+                require(dep is not None and weekday in dep.settings["windows"] and not dep.frozen(day),
+                        "Invalid stored window")
+                installation = selected[ident] = dep, set()
+            dep, chosen = installation
+            require(package not in chosen, "Duplicate stored upgrade")
+            chosen.add(package)
+            installed = dep.packages.get(package)
+            if installed not in older:
+                require(installed is not None and target > order(package[0], installed),
+                        "Invalid stored target")
+                older.add(installed)
+            if plain:
+                plain_slots += 1
     used = plain_slots + len(charged)
     require(used <= slots, "Invalid stored slot count")
     if used < slots:
-        for ident, dep, name, _, choices in eligible_pairs(fleet, day % 7):
-            if (ident, name) not in selected and not dep.frozen(day):
+        for ident, dep, name, _, choices in eligible_pairs(fleet, weekday):
+            if (ident not in selected or name not in selected[ident][1]) and not dep.frozen(day):
                 require(not choices.closing(choices.indices[order(name[0], dep.packages[name])]),
                         "Stored plan has an unfilled actionable slot")
-    return saved
