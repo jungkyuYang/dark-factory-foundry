@@ -113,6 +113,7 @@ class Fleet:
         self.active_tokens = {}
         self.used_tokens = set()
         self.coverage = defaultdict(dict)
+        self.coverage_sets = defaultdict(dict)
         self.totals = ExposureTotals()
         self.patch_choices = {}
         self.patch_rank = None
@@ -142,9 +143,10 @@ class Fleet:
         cached = self.coverage[package]
         if version not in cached:
             number = self.releases[package][version]
-            cached[version] = tuple((aid, adv.interval)
-                                    for aid, adv in self.by_package[package].items()
-                                    if adv.covers(number))
+            coverage = tuple((aid, adv.interval)
+                             for aid, adv in self.by_package[package].items()
+                             if adv.covers(number))
+            cached[version] = self.coverage_sets[package].setdefault(coverage, coverage)
         return cached[version]
 
     def scan(self, ident, inventory, day):
@@ -156,13 +158,19 @@ class Fleet:
                 conflict("unknown_release", "Scanned package version is not released")
         opened = {}
         for name, version in inventory.items():
-            if dep.packages.get(name) == version:
+            installed = dep.packages.get(name)
+            if installed == version:
+                if name in dep.open:
+                    opened[name] = dep.open[name]
+                continue
+            coverage = self.covering(name, version)
+            if installed is not None and coverage is self.covering(name, installed):
                 if name in dep.open:
                     opened[name] = dep.open[name]
                 continue
             previous = dep.open.get(name, {})
             exposures = {aid: previous.get(aid, (day, day + interval))
-                         for aid, interval in self.covering(name, version)}
+                         for aid, interval in coverage}
             if exposures:
                 opened[name] = exposures
         criticality = dep.settings["criticality"]
@@ -204,6 +212,7 @@ class Fleet:
         package = body["package"]
         self.by_package[package][ident] = advisory
         self.coverage.pop(package, None)
+        self.coverage_sets.pop(package, None)
         day = body["day"]
         dates = day, day + advisory.interval
         releases = self.releases.get(package, {})
