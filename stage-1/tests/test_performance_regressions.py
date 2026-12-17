@@ -92,10 +92,11 @@ class PerformanceRegressions(unittest.TestCase):
         later = self.scan("b", "lib", "1.0.0", 2, "same-inventory", "rotated")
         old_snapshot = self.call("/_test/export")[1]
         self.assertEqual(json.loads(old_snapshot)["format"], journal.TEXT)
-        with patch.object(journal, "TEXT_BYTES", 1):
+        with patch.object(journal, "TEXT_BYTES", 1), patch.object(journal, "BLOCK_BYTES", 512):
             self.assertEqual(self.call("/_test/import", old_snapshot)[0], 204)
             snapshot = self.call("/_test/export")[1]
             self.assertEqual(json.loads(snapshot)["format"], journal.PACKED)
+            self.assertGreater(len(json.loads(snapshot)["journal"]), 1)
             altered = json.loads(snapshot)
             altered["journal"][0] = "A" + altered["journal"][0][1:]
             with self.assertRaises(Refusal) as caught:
@@ -109,6 +110,11 @@ class PerformanceRegressions(unittest.TestCase):
             self.assertEqual(self.scan("a", "lib", "1.0.0", 0, "unknown", "rotated"), refusal)
             self.assertEqual(self.scan("a", "lib", "1.0.0", 0, 'accepted"with-escape', "rotated"), saved)
             self.assertEqual(self.scan("b", "lib", "1.0.0", 2, "same-inventory", "rotated"), later)
+            self.assertEqual(self.call("/plans", dict(day=3, slots=0))[0], 201)
+            appended = self.call("/_test/export")[1]
+            self.store.db.close()
+            self.store = Store(self.filename)
+            self.assertEqual(self.call("/_test/export")[1], appended)
 
 
 if __name__ == "__main__":
