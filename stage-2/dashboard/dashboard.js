@@ -21,7 +21,10 @@ async function get(path, token, signal) {
     throw new Error("Enter a valid ops token to view the fleet.");
   }
   if (!response.ok) throw new Error("The fleet could not be loaded. Try again.");
-  return response.json();
+  // Preserve exact decimal days and counters on browsers that parse JSON numbers as doubles.
+  const raw = await response.text();
+  return JSON.parse(raw.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+    literal => literal.startsWith('"') ? literal : `"${literal}"`));
 }
 
 function element(tag, value, name, className) {
