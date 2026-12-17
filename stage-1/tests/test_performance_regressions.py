@@ -89,6 +89,7 @@ class PerformanceRegressions(unittest.TestCase):
         self.release("lib", "1.0.0")
         saved = self.scan("a", "lib", "1.0.0", 0, 'accepted"with-escape')
         self.call("/tokens", dict(role="scanner", token="rotated", day=1))
+        later = self.scan("b", "lib", "1.0.0", 2, "same-inventory", "rotated")
         old_snapshot = self.call("/_test/export")[1]
         self.assertEqual(json.loads(old_snapshot)["format"], journal.TEXT)
         with patch.object(journal, "TEXT_BYTES", 1):
@@ -107,6 +108,7 @@ class PerformanceRegressions(unittest.TestCase):
             self.assertEqual(self.call("/_test/export")[1], snapshot)
             self.assertEqual(self.scan("a", "lib", "1.0.0", 0, "unknown", "rotated"), refusal)
             self.assertEqual(self.scan("a", "lib", "1.0.0", 0, 'accepted"with-escape', "rotated"), saved)
+            self.assertEqual(self.scan("b", "lib", "1.0.0", 2, "same-inventory", "rotated"), later)
 
 
 if __name__ == "__main__":
