@@ -1,0 +1,323 @@
+"""HTTP API and transactional journal for Exposure Stage 1."""
+
+import hashlib
+import hmac
+import os
+import re
+import socket
+import sqlite3
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+import planner
+import validation as check
+from fleet import Fleet
+
+
+READERS = ("ops", "team")
+ROUTES = {
+    ("GET", "summary"): ("summary", ("ops",), None),
+    ("GET", "exposures"): ("exposures", READERS, None),
+    ("GET", "advisories", None): ("advisory", ("ops",), "advisory"),
+    ("GET", "deployments", None): ("deployment", READERS, "deployment"),
+    ("POST", "releases"): ("release", ("feed",), None),
+    ("POST", "advisories"): ("publish", ("feed",), None),
+    ("POST", "advisories", None, "exploited"): ("exploit", ("feed",), "advisory"),
+    ("POST", "deployments", None, "scans"): ("scan", ("scanner",), "deployment"),
+    ("POST", "deployments", None, "changes"): ("change", ("ops",), "deployment"),
+    ("POST", "tokens"): ("rotate", ("ops",), None),
+    ("POST", "plans"): ("plan", ("ops",), None),
+}
+
+
+def resolve(method, parts, caller, fleet):
+    pattern = (method, *parts)
+    if len(parts) >= 2 and parts[0] in ("deployments", "advisories"):
+        pattern = (method, parts[0], None, *parts[2:])
+    route = ROUTES.get(pattern)
+    if route is None:
+        check.missing()
+    action, allowed, resource = route
+    if caller[0] not in allowed:
+        raise check.Refusal(403, "forbidden", "Caller is not permitted to use this endpoint")
+    ident = None
+    if resource is not None:
+        ident = parts[1]
+        if resource == "deployment":
+            fleet.deployment(ident, caller)
+        elif ident not in fleet.advisories:
+            check.missing()
+    return action, ident
+
+
+def read(fleet, action, ident, caller, query):
+    if action == "summary":
+        return fleet.summary()
+    if action == "deployment":
+        return {"deployment": fleet.deployments[ident].view()}
+    if action == "advisory":
+        return {"advisory": fleet.advisories[ident].view}
+
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True, errors="strict")
+    except ValueError:
+        check.require(False, "Malformed query")
+    options = dict(pairs)
+    check.require(len(pairs) == len(options)
+                  and options.keys() <= {"deployment_id", "limit", "after"},
+                  "Unexpected query parameters")
+    deployment = options.get("deployment_id")
+    if deployment is not None:
+        fleet.deployment(deployment, caller)
+    limit = options.get("limit", "100")
+    check.require(re.fullmatch(r"[0-9]+", limit) is not None, "Invalid limit")
+    limit = int(limit)
+    check.integer(limit, "limit", 1, 500)
+    after = "", ""
+    if "after" in options:
+        after = options["after"].split("/")
+        check.require(len(after) == 2 and all(check.matches(check.IDENTIFIER, el) for el in after),
+                      "Invalid exposure cursor")
+    return fleet.exposures(caller, deployment, limit, after)
+
+
+def execute(fleet, action, ident, body, saved_plan=None):
+    try:
+        return fleet.write(action, ident, body, saved_plan)
+    except check.Refusal as refusal:
+        return refusal.status, refusal.body
+
+
+class State:
+    def __init__(self, initial):
+        self.initial = initial
+        self.fleet = Fleet(initial)
+        self.retries = {}
+        self.events = []
+
+    def remember(self, caller, key, path, body_bytes, status, response, event):
+        self.retries[(caller, key)] = path, body_bytes, status, response
+        self.events.append(event)
+
+    def restore(self, event):
+        entry = check.decode(event)
+        check.require(type(entry) is list and len(entry) == 5, "Invalid journal entry")
+        role, key, path, body, result = entry
+        check.require(role in ("ops", "feed", "scanner") and type(path) is str
+                      and type(result) is list and len(result) == 2, "Invalid journal entry")
+        validate_key(key)
+        caller = role, ""
+        check.require(caller in self.fleet.active_tokens and (caller, key) not in self.retries
+                      and path.startswith("/"), "Invalid journal caller or key")
+        action, ident = resolve("POST", path[1:].split("/"), caller, self.fleet)
+        check.write(action, body)
+        status, answer = result
+        saved_plan = None
+        if action == "plan" and status == 201:
+            check.fields(answer, ("plan",))
+            check.fields(answer["plan"], ("day", "slots", "upgrades"))
+            saved_plan = planner.validate_saved(self.fleet, body["day"], body["slots"],
+                                                answer["plan"]["upgrades"])
+        computed = execute(self.fleet, action, ident, body, saved_plan)
+        check.require(check.encode(computed) == check.encode(result), "Invalid stored response")
+        check.require(check.encode(entry) == event, "Invalid journal encoding")
+        self.remember(caller, key, path, check.encode(body), status, check.encode(answer), event)
+
+    @staticmethod
+    def export(initial, events):
+        initial = check.encode(initial)
+        journal = b"[" + b",".join(events) + b"]"
+        digest = hashlib.sha256(initial + b"\n" + journal).hexdigest().encode()
+        return (b'{"format":"exposure-stage-1-journal","sha256":"' + digest +
+                b'","initial":' + initial + b',"journal":' + journal + b"}")
+
+    @classmethod
+    def import_document(cls, document):
+        check.fields(document, ("format", "sha256", "initial", "journal"))
+        checksum = document["sha256"]
+        check.require(document["format"] == "exposure-stage-1-journal" and
+                      type(checksum) is str and re.fullmatch(r"[0-9a-f]{64}", checksum) and
+                      type(document["journal"]) is list, "Invalid export format")
+        initial = document["initial"]
+        if initial is not None:
+            check.reset(initial)
+        events = list(map(check.encode, document["journal"]))
+        journal = b"[" + b",".join(events) + b"]"
+        expected = hashlib.sha256(check.encode(initial) + b"\n" + journal).hexdigest()
+        check.require(hmac.compare_digest(checksum, expected), "Invalid export checksum")
+        state = cls(initial)
+        try:
+            for event in events:
+                state.restore(event)
+        except check.Refusal:
+            check.require(False, "Invalid export journal")
+        return state
+
+
+def validate_key(key):
+    check.require(type(key) is str and 1 <= len(key) <= 200, "Invalid Idempotency-Key")
+
+
+class Store:
+    def __init__(self, filename):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(filename, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS initial (payload BLOB NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY, "
+                        "payload BLOB NOT NULL)")
+        self.state = self.load()
+
+    def load(self):
+        initial = self.db.execute("SELECT payload FROM initial").fetchone()
+        state = State(check.decode(initial[0]) if initial else None)
+        for (event,) in self.db.execute("SELECT payload FROM events ORDER BY sequence"):
+            state.restore(event)
+        return state
+
+    def install(self, state):
+        with self.lock:
+            with self.db:
+                self.db.execute("DELETE FROM initial")
+                self.db.execute("DELETE FROM events")
+                self.db.execute("INSERT INTO initial (payload) VALUES (?)",
+                                (check.encode(state.initial),))
+                self.db.executemany("INSERT INTO events (payload) VALUES (?)",
+                                    ((event,) for event in state.events))
+            self.state = state
+
+    def request(self, method, path, parts, query, headers, raw):
+        if method == "GET" and parts == ["health"]:
+            return 200, b'{"status":"ok"}'
+        if parts and parts[0] == "_test":
+            return self.transfer(method, parts[1:], raw)
+
+        with self.lock:
+            state = self.state
+            scheme, sep, credential = headers.get("Authorization", "").partition(" ")
+            caller = None
+            if sep and scheme.lower() == "bearer" and credential:
+                caller = state.fleet.tokens.get(credential)
+                if caller is None:
+                    try:
+                        caller = state.fleet.tokens.get(credential.encode("latin1").decode("utf-8"))
+                    except UnicodeError:
+                        pass
+            if caller is None:
+                raise check.Refusal(401, "unauthenticated", "Unknown or missing bearer token")
+            action, ident = resolve(method, parts, caller, state.fleet)
+            if method == "GET":
+                return 200, check.encode(read(state.fleet, action, ident, caller, query))
+            body = check.decode(raw)
+            check.write(action, body)
+            key_headers = headers.get_all("Idempotency-Key", [])
+            check.require(len(key_headers) == 1, "Expected one Idempotency-Key")
+            key = key_headers[0]
+            validate_key(key)
+            return self.write(state, caller, key, path, action, ident, body)
+
+    def write(self, state, caller, key, path, action, ident, body):
+        body_bytes = check.encode(body)
+        previous = state.retries.get((caller, key))
+        if previous is not None:
+            old_path, old_body, status, response = previous
+            if (path, body_bytes) != (old_path, old_body):
+                check.conflict("idempotency_key_reuse", "Key was used for another request")
+            return status, response
+        try:
+            status, answer = execute(state.fleet, action, ident, body)
+            response = check.encode(answer)
+            event = check.encode([caller[0], key, path, body, [status, answer]])
+            with self.db:
+                self.db.execute("INSERT INTO events (payload) VALUES (?)", (event,))
+            state.remember(caller, key, path, body_bytes, status, response, event)
+        except Exception:
+            # A failed write must leave subsequent requests at the durable state.
+            self.state = self.load()
+            raise
+        return status, response
+
+    def transfer(self, method, parts, raw):
+        if method == "GET" and parts == ["export"]:
+            with self.lock:
+                initial, events = self.state.initial, self.state.events.copy()
+            return 200, State.export(initial, events)
+        if method == "POST" and parts == ["reset"]:
+            initial = check.decode(raw)
+            check.reset(initial)
+            self.install(State(initial))
+            return 204, b""
+        if method == "POST" and parts == ["import"]:
+            self.install(State.import_document(check.decode(raw)))
+            return 204, b""
+        check.missing()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.request.settimeout(15)
+        super().setup()
+
+    def log_message(self, *_):
+        pass
+
+    def body(self):
+        length = self.headers.get("Content-Length", "0")
+        if self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]+", length):
+            self.close_connection = True
+            return b""
+        return self.rfile.read(int(length))
+
+    def handle_request(self):
+        try:
+            parsed = urlsplit(self.path)
+            parts = [unquote(part) for part in parsed.path[1:].split("/")]
+            if any("/" in part for part in parts):
+                parts = parsed.path[1:].split("/")
+            path = "/" + "/".join(parts)
+            raw = self.body()
+            status, response = self.server.store.request(
+                self.command, path, parts, parsed.query, self.headers, raw)
+        except check.Refusal as refusal:
+            status, response = refusal.status, check.encode(refusal.body)
+        except (OSError, OverflowError):
+            self.close_connection = True
+            return
+        except ValueError:
+            status, response = 422, b'{"error":{"code":"validation_failed","message":"Invalid request"}}'
+        except Exception as error:
+            print(f"Request failed: {type(error).__name__}", file=sys.stderr)
+            status, response = 500, b'{"error":{"code":"internal_error","message":"Request failed"}}'
+        try:
+            self.send_response(status)
+            if response:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        except OSError:
+            self.close_connection = True
+
+    do_GET = handle_request
+    do_POST = handle_request
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
+if __name__ == "__main__":
+    sys.set_int_max_str_digits(0)
+    filename = Path(os.environ.get("EXPOSURE_DB", "data/exposure.sqlite3"))
+    filename.parent.mkdir(parents=True, exist_ok=True)
+    store = Store(filename)
+    with Server(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler) as server:
+        server.store = store
+        server.serve_forever()
