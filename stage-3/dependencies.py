@@ -164,13 +164,28 @@ class Model:
     def legal(self, chosen):
         for i, target in chosen.items():
             bit = 1 << target
-            if not self.domains[i] & bit:
+            if target <= self.installed[i] or not self.domains[i] & bit:
                 return False
             for j, arc in self.arcs[i].items():
                 value = chosen.get(j, self.installed[j])
                 if not arc.supports[target] & (1 << value):
                     return False
         return True
+
+    def earliest_equivalent(self, i):
+        """Oldest installed version with identical dependency supports."""
+        equivalent = (1 << (self.installed[i] + 1)) - 1
+        for arc in self.arcs[i].values():
+            equivalent &= arc.equivalents[self.installed[i]]
+        return self.spellings[i][index(equivalent & -equivalent)]
+
+    def capacity_possible(self, seed, allowed, free, room):
+        """Inexpensive necessary test with no fixed upgrades."""
+        domains = self.domains.copy()
+        domains[seed] &= allowed
+        return bool(domains[seed] and self.propagate(domains, (seed,)) and
+                    sum(not (domains[i] & (self.current[i] | free.get(i, 0)))
+                        for i in self.components[seed]) <= room)
 
     def search(self, seed, allowed, fixed, free, room, preference=None, branch_limit=None):
         """Find a legal extension rooted at a specified closing package.

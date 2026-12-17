@@ -283,7 +283,10 @@ def independent_upgrades(fleet, day, slots):
 
 
 def model_for(fleet, dep):
-    inventory = tuple(sorted(dep.packages.items()))
+    return inventory_model(fleet, tuple(sorted(dep.packages.items())))
+
+
+def inventory_model(fleet, inventory):
     model = fleet.plan_models.get(inventory)
     if model is None:
         model = Model(fleet, inventory)
@@ -307,6 +310,8 @@ class DayPlanner:
         self.closers = {}
         self.scores = {}
         self.bundles = {}
+        self.relaxed_models = {}
+        self.relaxed_results = {}
         for ident in fleet.deployment_ids:
             dep = fleet.deployments[ident]
             if not dep.open or day % 7 not in dep.settings["windows"] or dep.frozen(day):
@@ -363,6 +368,7 @@ class DayPlanner:
 
     def offers(self):
         buckets = defaultdict(list)
+        ranked_direct = {}
         # Bound only discretionary scoring. The final feasibility pass
         # considers every closing value, including alternatives to these offers.
         bundle_budget = 160
@@ -372,9 +378,13 @@ class DayPlanner:
             for i in closing:
                 mask = closing[i]
                 _, risks = self.scores[ident, i]
-                direct = sorted((index(b) for b in bits(mask & model.direct[i])),
-                                key=lambda j: (risks[j], -j))
-                offers = [{i: j} for j in direct[:1 if model.names[i][0] == "plain" else 4]]
+                private = model.names[i][0] == "plain"
+                direct = mask & model.direct[i]
+                ranked_key = direct, id(risks), private
+                if ranked_key not in ranked_direct:
+                    ranked_direct[ranked_key] = sorted(
+                        (index(b) for b in bits(direct)), key=lambda j: (risks[j], -j))[:1 if private else 4]
+                offers = [{i: j} for j in ranked_direct[ranked_key]]
                 coordinated = mask & ~model.direct[i]
                 cache_key = model, i, coordinated, risks
                 if coordinated and (bundle_budget or cache_key in self.bundles):
@@ -389,7 +399,6 @@ class DayPlanner:
                     moves = tuple(sorted((model.names[k], model.numbers[k][j])
                                          for k, j in offer.items()))
                     gain = sum(self.gain(ident, model, k, j) for k, j in offer.items())
-                    private = model.names[i][0] == "plain"
                     key = moves, ident if private else ""
                     buckets[key].append((ident, offer, gain * dep.settings["criticality"]))
         return buckets
@@ -451,10 +460,44 @@ class DayPlanner:
                 direct &= free.get(i, 0)
             if direct:
                 return {i: index(direct)}
+            if len(group) > 1:
+                infeasible, witness = self.relaxed_extension(model, group, i, allowed, free)
+                if infeasible or witness is not None:
+                    return witness
         result = model.search(i, allowed, fixed, free, self.room)
         if result is None and len(blocked) < 128:
             blocked.add(key)
         return result
+
+    def relaxed_extension(self, model, group, seed, allowed, free):
+        """Reuse a proof or witness across equivalent installed versions.
+
+        Replacing an unchanged version with its oldest equivalent preserves
+        every dependency check and can only add upgrade options. A witness
+        from the larger domain must still pass the original deployment's checks.
+        """
+        key = model, group
+        if key not in self.relaxed_models:
+            inventory = tuple((model.names[i], model.earliest_equivalent(i)) for i in group)
+            self.relaxed_models[key] = inventory_model(self.fleet, inventory)
+        relaxed = self.relaxed_models[key]
+        local_seed = relaxed.positions[model.names[seed]]
+        local_free = {relaxed.positions[model.names[i]]: mask for i, mask in free.items()}
+        proof_key = relaxed, local_seed, allowed, tuple(local_free.items()), self.room
+        cached = self.relaxed_results.get(proof_key)
+        if cached is None:
+            possible = relaxed.capacity_possible(local_seed, allowed, local_free, self.room)
+            witness = relaxed.search(local_seed, allowed, {}, local_free, self.room,
+                                     branch_limit=16) if possible else None
+            cached = not possible, witness
+            if len(self.relaxed_results) < 4096:
+                self.relaxed_results[proof_key] = cached
+        infeasible, witness = cached
+        if witness is not None:
+            mapped = {group[i]: target for i, target in witness.items()}
+            if model.legal(mapped):
+                return False, mapped
+        return infeasible, None
 
     def saturate(self):
         # A new shared purchase can make an earlier, previously unaffordable

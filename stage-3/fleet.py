@@ -177,6 +177,7 @@ class Fleet:
         self.coverage = defaultdict(dict)
         self.coverage_sets = defaultdict(dict)
         self.exposure_cohorts = {}
+        self.scan_transitions = {}
         self.verified_inventory = None
         self.totals = ExposureTotals()
         self.patch_choices = {}
@@ -226,8 +227,39 @@ class Fleet:
                 if order(name[0], version) not in self.releases.get(name, ()):
                     conflict("unknown_release", "Scanned package version is not released")
             self.verified_inventory = inventory
-        criticality = dep.settings["criticality"]
         boundary = self.totals.boundary(day)
+        if inventory is dep.packages:
+            opened, deltas = dep.open, ()
+        else:
+            key = id(dep.packages) if dep.packages else 0, id(dep.open) if dep.open else 0, id(inventory), day
+            cached = self.scan_transitions.get(key)
+            if cached is None:
+                opened, deltas = self.scan_transition(dep, inventory, day)
+                # Original maps stay alive while their identities are cached.
+                cached = dep.packages, dep.open, inventory, opened, deltas
+                if len(self.scan_transitions) >= 128:
+                    self.scan_transitions.pop(next(iter(self.scan_transitions)))
+                self.scan_transitions[key] = cached
+            _, _, _, opened, deltas = cached
+        criticality = dep.settings["criticality"]
+        for due, (count, exploited, weight) in deltas:
+            self.totals.adjust(due, count, exploited, criticality * weight)
+        dep.open = opened
+        dep.patch_targets = {name: target for name, target in dep.patch_targets.items()
+                             if dep.packages.get(name) == inventory.get(name) and name in opened}
+        dep.packages = inventory
+        dep.last_scan_day = day
+        snapshot = (day, inventory, opened)
+        if dep.scans and dep.scans[-1][0] == day:
+            dep.scans[-1] = snapshot
+        else:
+            dep.scans.append(snapshot)
+        self.patch_rank = None
+        self.advance(day, boundary)
+        return dep
+
+    def scan_transition(self, dep, inventory, day):
+        deltas = {}
         opened = {}
         for name, version in inventory.items():
             installed = dep.packages.get(name)
@@ -243,42 +275,30 @@ class Fleet:
                 continue
             if coverage and not previous:
                 exposures = opened_cohort(coverage, day)
-                self.exposure_deltas(exposures, criticality, 1)
+                self.cohort_delta(deltas, exposures, 1)
                 opened[name] = exposures
                 continue
             if not coverage:
                 if previous:
-                    self.exposure_deltas(previous, criticality, -1)
+                    self.cohort_delta(deltas, previous, -1)
                 continue
             exposures = {}
             for aid, interval in coverage:
                 dates = previous.get(aid) if previous else None
                 if dates is None:
                     dates = day, day + interval
-                    self.exposure_delta(aid, dates[1], criticality, 1)
+                    self.scan_delta(deltas, aid, dates[1], 1)
                 exposures[aid] = dates
             if exposures:
                 opened[name] = exposures
             if previous:
                 for aid, (_, due) in previous.items():
                     if aid not in exposures:
-                        self.exposure_delta(aid, due, criticality, -1)
+                        self.scan_delta(deltas, aid, due, -1)
         for name, previous in dep.open.items():
             if name not in inventory:
-                self.exposure_deltas(previous, criticality, -1)
-        dep.open = opened
-        dep.patch_targets = {name: target for name, target in dep.patch_targets.items()
-                             if dep.packages.get(name) == inventory.get(name) and name in opened}
-        dep.packages = inventory
-        dep.last_scan_day = day
-        snapshot = (day, inventory, opened)
-        if dep.scans and dep.scans[-1][0] == day:
-            dep.scans[-1] = snapshot
-        else:
-            dep.scans.append(snapshot)
-        self.patch_rank = None
-        self.advance(day, boundary)
-        return dep
+                self.cohort_delta(deltas, previous, -1)
+        return opened, tuple(deltas.items())
 
     def exposure_delta(self, aid, due, criticality, count):
         advisory = self.advisories[aid]
@@ -286,25 +306,32 @@ class Fleet:
         self.totals.adjust(due, count, count if flagged else 0,
                            criticality * advisory.weight * count)
 
-    def exposure_deltas(self, exposures, criticality, sign):
-        """Apply a shared exposure cohort once per deadline bucket."""
+    def scan_delta(self, deltas, aid, due, sign):
+        advisory = self.advisories[aid]
+        bucket = deltas.setdefault(due, [0, 0, 0])
+        bucket[0] += sign
+        if advisory.view["exploited_day"] is not None:
+            bucket[1] += sign
+        bucket[2] += sign * advisory.weight
+
+    def cohort_delta(self, deltas, exposures, sign):
+        """Account for a shared exposure cohort once per deadline bucket."""
         key = id(exposures)
         cached = self.exposure_cohorts.get(key)
         if cached is None:
             buckets = {}
             for aid, (_, due) in exposures.items():
-                advisory = self.advisories[aid]
-                bucket = buckets.setdefault(due, [0, 0, 0])
-                bucket[0] += 1
-                bucket[1] += advisory.view["exploited_day"] is not None
-                bucket[2] += advisory.weight
+                self.scan_delta(buckets, aid, due, 1)
             # The retained immutable map keeps its identity unique until eviction.
             cached = exposures, tuple(buckets.items())
             if len(self.exposure_cohorts) >= 1024:
                 self.exposure_cohorts.pop(next(iter(self.exposure_cohorts)))
             self.exposure_cohorts[key] = cached
         for due, (count, exploited, weight) in cached[1]:
-            self.totals.adjust(due, sign * count, sign * exploited, sign * criticality * weight)
+            bucket = deltas.setdefault(due, [0, 0, 0])
+            bucket[0] += sign * count
+            bucket[1] += sign * exploited
+            bucket[2] += sign * weight
 
     def advance(self, day, boundary):
         self.summary_history.extend(boundary)
@@ -321,6 +348,7 @@ class Fleet:
         self.by_package[package][ident] = advisory
         self.coverage.pop(package, None)
         self.coverage_sets.pop(package, None)
+        self.scan_transitions.clear()
         day = body["day"]
         dates = day, day + advisory.interval
         for dep in self.deployments.values():
@@ -400,6 +428,7 @@ class Fleet:
                 self.totals.adjust(dates[1], 0, 1, weight)
         advisory.view = dict(advisory.view, exploited_day=body["day"])
         self.exposure_cohorts.clear()
+        self.scan_transitions.clear()
         return 200, {"advisory": advisory.view}
 
     def write_scan(self, ident, body, saved_plan):
