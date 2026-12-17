@@ -1,6 +1,7 @@
 """Small deterministic regressions for cached rankings and packed journals."""
 
 import email.message
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
@@ -115,6 +116,56 @@ class PerformanceRegressions(unittest.TestCase):
             self.store.db.close()
             self.store = Store(self.filename)
             self.assertEqual(self.call("/_test/export")[1], appended)
+
+    def test_deadline_cohorts_are_shared_and_reopening_replaces_dates(self):
+        for version in ("1.0.2", "1.0.1", "1.0.0"):
+            self.release("lib", version)
+        self.scan("a", "lib", "1.0.0", 0)
+        self.scan("b", "lib", "1.0.1", 0)
+        for day, name in enumerate(("first", "second", "third")):
+            self.call("/advisories", dict(advisory_id=name, package="lib", day=day,
+                      ranges=[dict(introduced=None, fixed="1.0.2")], severity=45,
+                      likelihood=0), "feed")
+        for day, risk in ((90, 270), (91, 630), (92, 990), (93, 1350)):
+            self.assertEqual(self.plan(day), ("a", "1.0.2"))
+            self.assertEqual(json.loads(self.call("/summary")[1])["risk"], risk)
+        choices = self.store.state.fleet.patch_choices["lib"]
+        self.assertEqual(choices.cohorts.cache_info().misses, 1)
+        self.assertEqual(choices.profile.cache_info().misses, 4)
+        self.call("/deployments/a/scans", dict(day=93, packages=[]), "scan")
+        self.scan("a", "lib", "1.0.0", 93)
+        self.assertEqual(self.plan(94), ("b", "1.0.2"))
+        self.assertEqual(json.loads(self.call("/summary")[1])["risk"], 810)
+
+    def test_exploit_deltas_and_summary_are_linearizable(self):
+        self.release("lib", "1.0.0")
+        for ident in ("a", "b"):
+            self.scan(ident, "lib", "1.0.0", 0)
+        for i in range(25):
+            self.advisory(f"flag{i}", "lib", 45)
+        self.call("/plans", dict(day=91, slots=0))
+
+        def request(i):
+            if i % 2 == 0:
+                result, _ = self.call(f"/advisories/flag{i // 2}/exploited", dict(day=91),
+                                      "feed", f"exploit-{i}")
+                self.assertEqual(result, 200)
+            else:
+                summary = json.loads(self.call("/summary")[1])
+                self.assertEqual((summary["day"], summary["open_exposures"], summary["overdue"]),
+                                 (91, 50, 50))
+                self.assertEqual(summary["risk"], 50 * 45 * 5 + summary["exploited_open"] * 45 * 45)
+                self.assertEqual(summary["exploited_open"] % 2, 0)
+
+        with ThreadPoolExecutor(50) as executor:
+            list(executor.map(request, range(50)))
+        self.assertEqual(json.loads(self.call("/summary")[1])["risk"], 112500)
+        self.call("/deployments/a/changes", dict(day=91, criticality=3))
+        self.call("/deployments/b/scans", dict(day=91, packages=[]), "scan")
+        snapshot = self.call("/_test/export")[1]
+        self.assertEqual(self.call("/_test/import", snapshot)[0], 204)
+        expected = dict(day=91, open_exposures=25, overdue=25, exploited_open=25, risk=168750)
+        self.assertEqual(json.loads(self.call("/summary")[1]), expected)
 
 
 if __name__ == "__main__":
