@@ -3,6 +3,8 @@
 import json
 import re
 
+from versions import ECOSYSTEMS, order
+
 
 class Refusal(Exception):
     def __init__(self, status, code, message):
@@ -45,7 +47,6 @@ def decode(raw):
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 
 
 def matches(pattern, value):
@@ -56,10 +57,21 @@ def text(pattern, value, field):
     require(matches(pattern, value), f"Invalid {field}")
 
 
-def version_number(value):
-    # Padding each component to nine digits gives an exact, sortable integer.
-    major, minor, patch = map(int, value.split("."))
-    return major * 10**18 + minor * 10**9 + patch
+def ecosystem(value):
+    require(value in ECOSYSTEMS, "Invalid ecosystem")
+    return value
+
+
+def package_key(body):
+    return body.get("ecosystem", "plain"), body["package"]
+
+
+def version(kind, value):
+    require(isinstance(value, str), "Invalid version")
+    try:
+        return order(kind, value)
+    except ValueError:
+        require(False, "Invalid version")
 
 
 def integer(value, field, low, high=None):
@@ -120,15 +132,15 @@ def advisory(body):
     text(PACKAGE, body["package"], "package")
     integer(body["severity"], "severity", 0, 100)
     integer(body["likelihood"], "likelihood", 0, 1000)
+    kind = ecosystem(package_key(body)[0])
     ranges = body["ranges"]
     require(type(ranges) is list and 1 <= len(ranges) <= 10, "Invalid ranges")
     for interval in ranges:
         fields(interval, ("introduced", "fixed"))
         start, end = interval["introduced"], interval["fixed"]
-        for bound in (start, end):
-            if bound is not None:
-                text(VERSION, bound, "version")
-        require(start is None or end is None or version_number(start) < version_number(end),
+        lower = None if start is None else version(kind, start)
+        upper = None if end is None else version(kind, end)
+        require(lower is None or upper is None or lower < upper,
                 "Range must have increasing bounds")
 
 
@@ -136,21 +148,22 @@ def scan(packages):
     require(type(packages) is list, "Expected a package list")
     seen = set()
     for package in packages:
-        fields(package, ("package", "version"))
-        name = package["package"]
-        text(PACKAGE, name, "package")
-        text(VERSION, package["version"], "version")
+        fields(package, ("package", "version"), ("ecosystem",))
+        name = package_key(package)
+        text(PACKAGE, name[1], "package")
+        version(ecosystem(name[0]), package["version"])
         require(name not in seen, "Duplicate scanned package")
         seen.add(name)
 
 
 def write(action, body):
-    if action == "release":
-        fields(body, ("day", "package", "version"))
+    if action in ("release", "yank"):
+        fields(body, ("day", "package", "version"), ("ecosystem",))
         text(PACKAGE, body["package"], "package")
-        text(VERSION, body["version"], "version")
+        version(ecosystem(package_key(body)[0]), body["version"])
     elif action == "publish":
-        fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"))
+        fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"),
+               ("ecosystem",))
         advisory(body)
     elif action == "exploit":
         fields(body, ("day",))
@@ -164,6 +177,12 @@ def write(action, body):
     elif action == "plan":
         fields(body, ("day", "slots"))
         integer(body["slots"], "slots", 0, 1000)
+    elif action == "freeze":
+        fields(body, ("deployment_id", "from", "until", "day"))
+        text(IDENTIFIER, body["deployment_id"], "deployment_id")
+        integer(body["day"], "day", 0)
+        integer(body["from"], "from", body["day"])
+        integer(body["until"], "until", body["from"])
     elif action == "rotate":
         fields(body, ("day", "token"), ("role", "team_id"))
         require(len(body) == 3, "Expected exactly one token owner")

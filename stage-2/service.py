@@ -1,4 +1,4 @@
-"""HTTP API and transactional journal for Exposure Stage 1."""
+"""HTTP API and transactional journal for Exposure Stage 2."""
 
 import os
 import re
@@ -17,6 +17,12 @@ import validation as check
 from fleet import Fleet
 
 
+STATIC = Path(__file__).with_name("dashboard")
+DASHBOARD = {
+    "/dashboard": ("index.html", "text/html; charset=utf-8"),
+    "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+}
 READERS = ("ops", "team")
 ROUTES = {
     ("GET", "summary"): ("summary", ("ops",), None),
@@ -24,6 +30,8 @@ ROUTES = {
     ("GET", "advisories", None): ("advisory", ("ops",), "advisory"),
     ("GET", "deployments", None): ("deployment", READERS, "deployment"),
     ("POST", "releases"): ("release", ("feed",), None),
+    ("POST", "yanks"): ("yank", ("feed",), None),
+    ("POST", "freezes"): ("freeze", READERS, None),
     ("POST", "advisories"): ("publish", ("feed",), None),
     ("POST", "advisories", None, "exploited"): ("exploit", ("feed",), "advisory"),
     ("POST", "deployments", None, "scans"): ("scan", ("scanner",), "deployment"),
@@ -67,7 +75,7 @@ def read(fleet, action, ident, caller, query):
         check.require(False, "Malformed query")
     options = dict(pairs)
     check.require(len(pairs) == len(options)
-                  and options.keys() <= {"deployment_id", "limit", "after"},
+                  and options.keys() <= {"deployment_id", "limit", "after", "ecosystem"},
                   "Unexpected query parameters")
     deployment = options.get("deployment_id")
     if deployment is not None:
@@ -81,14 +89,23 @@ def read(fleet, action, ident, caller, query):
         after = options["after"].split("/")
         check.require(len(after) == 2 and all(check.matches(check.IDENTIFIER, el) for el in after),
                       "Invalid exposure cursor")
-    return fleet.exposures(caller, deployment, limit, after)
+    ecosystem = check.ecosystem(options["ecosystem"]) if "ecosystem" in options else None
+    return fleet.exposures(caller, deployment, limit, after, ecosystem)
 
 
-def execute(fleet, action, ident, body, saved_plan=None):
+def execute(fleet, action, ident, body, caller, saved_plan=None):
     try:
-        return fleet.write(action, ident, body, saved_plan)
+        return fleet.write(action, ident, body, saved_plan, caller)
     except check.Refusal as refusal:
         return refusal.status, refusal.body
+
+
+def legacy_response(value):
+    if isinstance(value, dict):
+        return {key: legacy_response(item) for key, item in value.items() if key != "ecosystem"}
+    if isinstance(value, list):
+        return [legacy_response(item) for item in value]
+    return value
 
 
 class State:
@@ -116,36 +133,51 @@ class State:
                 return
         entry = check.decode(event)
         check.require(type(entry) is list and len(entry) == 5, "Invalid journal entry")
-        role, key, path, body, result = entry
-        check.require(role in ("ops", "feed", "scanner") and type(path) is str
+        owner, key, path, body, result = entry
+        legacy = isinstance(owner, str)
+        if legacy:
+            check.require(owner in ("ops", "feed", "scanner"), "Invalid journal caller")
+            caller = owner, ""
+        else:
+            check.require(type(owner) is list and len(owner) == 2
+                          and all(type(part) is str for part in owner), "Invalid journal caller")
+            caller = tuple(owner)
+        check.require(type(path) is str
                       and type(result) is list and len(result) == 2, "Invalid journal entry")
         validate_key(key)
-        caller = role, ""
         check.require(caller in self.fleet.active_tokens and (caller, key) not in self.retries
                       and path.startswith("/"), "Invalid journal caller or key")
         action, ident = resolve("POST", path[1:].split("/"), caller, self.fleet)
         check.write(action, body)
+        if legacy:
+            check.require(action not in ("freeze", "yank") and "ecosystem" not in body,
+                          "Invalid Stage 1 journal action")
+            if action == "scan":
+                check.require(all("ecosystem" not in row for row in body["packages"]),
+                              "Invalid Stage 1 scan")
         status, answer = result
         saved_plan = None
         if action == "plan" and status == 201:
             check.fields(answer, ("plan",))
             check.fields(answer["plan"], ("day", "slots", "upgrades"))
             saved_plan = planner.validate_saved(self.fleet, body["day"], body["slots"],
-                                                answer["plan"]["upgrades"])
-        computed = execute(self.fleet, action, ident, body, saved_plan)
+                                                answer["plan"]["upgrades"], legacy)
+        computed_status, computed_answer = execute(self.fleet, action, ident, body, caller,
+                                                   saved_plan)
+        computed = computed_status, legacy_response(computed_answer) if legacy else computed_answer
         check.require(check.encode(computed) == check.encode(result), "Invalid stored response")
         check.require(check.encode(entry) == event, "Invalid journal encoding")
         self.remember(caller, key, path, check.encode(body), status, check.encode(answer),
                       event if record else None)
 
     def restore_scan(self, match, body_bytes, answer, event):
-        key_field = match[1]
+        legacy, key_field, deployment = match.groups()
         if b"\\" in key_field:
             key = check.decode(key_field)
             check.require(check.encode(key) == key_field, "Invalid journal key encoding")
         else:
             key = key_field[1:-1].decode("ascii")
-        ident = match[2].decode("ascii")
+        ident = deployment.decode("ascii")
         caller = "scanner", ""
         validate_key(key)
         check.require(caller in self.fleet.active_tokens and (caller, key) not in self.retries,
@@ -154,7 +186,10 @@ class State:
         body_prefix = SCAN_BODY.match(body_bytes)
         check.require(body_prefix is not None and body_bytes.endswith(b"}"), "Invalid stored scan")
         day = int(body_prefix[1])
-        inventory, packages = scan_inventory(body_bytes[body_prefix.end():-1])
+        inventory, packages, legacy_packages = scan_inventory(body_bytes[body_prefix.end():-1])
+        if legacy:
+            check.require(legacy_packages is not None, "Invalid Stage 1 scan")
+            packages = legacy_packages
         dep = self.fleet.scan(ident, inventory, day)
         receipt = self.scan_receipts.get(ident)
         if receipt is None or receipt[0] is not dep.settings:
@@ -182,21 +217,24 @@ class State:
 
 
 SCAN_RECORD = re.compile(
-    rb'^\["scanner",("(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\.)*"),"/deployments/([A-Za-z0-9_.:-]+)/scans",')
+    rb'^\[(?:("scanner")|\["scanner",""\]),'
+    rb'("(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\.)*"),"/deployments/([A-Za-z0-9_.:-]+)/scans",')
 SCAN_BODY = re.compile(rb'^\{"day":(0|[1-9][0-9]*),"packages":')
 
 
 @lru_cache(maxsize=1024)
 def scan_inventory(payload):
     if payload == b"[]":
-        return {}, payload
+        return {}, payload, payload
     check.require(payload.startswith(b"[{") and payload.endswith(b"}]"), "Invalid stored inventory")
     rows = payload[2:-2].split(b"},{")
-    packages = [scan_package(row) for row in rows]
-    inventory = dict(packages)
+    packages = sorted((scan_package(row) for row in rows), key=lambda row: row[0])
+    inventory = {key: version for key, version, _, _ in packages}
     check.require(len(inventory) == len(rows), "Duplicate stored package")
-    ordered = sorted(zip(inventory, rows))
-    return inventory, b"[{" + b"},{".join(row for _, row in ordered) + b"}]"
+    current = b"[" + b",".join(row for _, _, row, _ in packages) + b"]"
+    legacy = b"[" + b",".join(row for _, _, _, row in packages) + b"]" if all(
+        row is not None for _, _, _, row in packages) else None
+    return inventory, current, legacy
 
 
 @lru_cache(maxsize=4096)
@@ -205,7 +243,9 @@ def scan_package(payload):
     row = check.decode(canonical)
     check.scan([row])
     check.require(check.encode(row) == canonical, "Invalid stored package encoding")
-    return row["package"], row["version"]
+    key = check.package_key(row)
+    legacy = canonical if "ecosystem" not in row else None
+    return key, row["version"], check.encode(dict(row, ecosystem=key[0])), legacy
 
 
 def validate_key(key):
@@ -288,9 +328,9 @@ class Store:
                 check.conflict("idempotency_key_reuse", "Key was used for another request")
             return status, response
         try:
-            status, answer = execute(state.fleet, action, ident, body)
+            status, answer = execute(state.fleet, action, ident, body, caller)
             response = check.encode(answer)
-            prefix = check.encode([caller[0], key, path])
+            prefix = check.encode([caller, key, path])
             event = (prefix[:-1] + b"," + body_bytes +
                      b",[" + str(status).encode() + b"," + response + b"]]")
             with self.db:
@@ -337,15 +377,20 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(int(length))
 
     def handle_request(self):
+        content_type = "application/json"
         try:
             parsed = urlsplit(self.path)
             parts = [unquote(part) for part in parsed.path[1:].split("/")]
             if any("/" in part for part in parts):
                 parts = parsed.path[1:].split("/")
             path = "/" + "/".join(parts)
-            raw = self.body()
-            status, response = self.server.store.request(
-                self.command, path, parts, parsed.query, self.headers, raw)
+            asset = DASHBOARD.get(path) if self.command == "GET" else None
+            if asset is not None:
+                status, response, content_type = 200, self.server.assets[path], asset[1]
+            else:
+                raw = self.body()
+                status, response = self.server.store.request(
+                    self.command, path, parts, parsed.query, self.headers, raw)
         except check.Refusal as refusal:
             status, response = refusal.status, check.encode(refusal.body)
         except (OSError, OverflowError):
@@ -359,7 +404,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.send_response(status)
             if response:
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            if content_type.startswith("text/html"):
+                self.send_header("Content-Security-Policy", "default-src 'self'; "
+                                 "object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
             self.send_header("Content-Length", str(len(response)))
             self.end_headers()
             self.wfile.write(response)
@@ -381,4 +430,6 @@ if __name__ == "__main__":
     store = Store(filename)
     with Server(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler) as server:
         server.store = store
+        server.assets = {path: (STATIC / filename).read_bytes()
+                         for path, (filename, _) in DASHBOARD.items()}
         server.serve_forever()

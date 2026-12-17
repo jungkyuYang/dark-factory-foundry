@@ -1,23 +1,27 @@
-"""Independent upgrade choices under a single fleet-wide slot cap."""
+"""Rank plain upgrades and allocate shared release slots by fleet risk reduction."""
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from functools import lru_cache
+from heapq import heappop, heappush
 from itertools import accumulate
 from operator import or_
+from struct import Struct
 
-from validation import fields, require
+from validation import fields, package_key, require, version
+from versions import ECOSYSTEMS, order
 
 
 class PackageChoices:
-    def __init__(self, releases, advisories):
-        self.versions = sorted(releases, key=releases.get)
-        self.indices = {version: index for index, version in enumerate(self.versions)}
-        numbers = [releases[version] for version in self.versions]
-        self.all_versions = (1 << len(numbers)) - 1
+    def __init__(self, releases, advisories, yanked):
+        numbers = sorted(releases)
+        self.versions = [releases[number] for number in numbers]
+        self.indices = {number: index for index, number in enumerate(numbers)}
+        self.available = ((1 << len(numbers)) - 1) ^ sum(
+            1 << self.indices[number] for number in yanked)
         self.advisories = {}
         self.bits = {}
-        self.deltas = [0] * (len(numbers) + 1)
-        for aid, advisory in advisories.items():
+        self.deltas = [0] * len(numbers)
+        for aid, advisory in sorted(advisories.items()):
             spans = []
             affected = 0
             weight = advisory.weight
@@ -27,21 +31,19 @@ class PackageChoices:
                     spans.append((left, right))
                     affected |= ((1 << right) - 1) ^ ((1 << left) - 1)
                     self.deltas[left] += weight
-                    self.deltas[right] -= weight
+                    if right < len(numbers):
+                        self.deltas[right] -= weight
             self.bits[aid] = 1 << len(self.advisories)
             self.advisories[aid] = affected, spans, weight
         self.contributions = list(self.advisories.values())
         self.affected = set(mask for mask, _, _ in self.advisories.values())
         self.options = {}
-        self.latest_profile = 0, self.deltas
-        self.profile = lru_cache(maxsize=16)(self.overdue_risks)
-        self.target = lru_cache(maxsize=512)(self.best_index)
         self.cohorts = lru_cache(maxsize=64)(self.deadline_cohorts)
 
     def closing(self, current):
         if current not in self.options:
             current_bit = 1 << current
-            newer = self.all_versions ^ ((current_bit << 1) - 1)
+            newer = self.available & -((current_bit << 1))
             closes = 0
             for affected in self.affected:
                 if affected & current_bit:
@@ -51,11 +53,6 @@ class PackageChoices:
             self.options[current] = closes
         return self.options[current]
 
-    def best(self, installed, overdue):
-        current = self.indices[installed]
-        gain, target = self.target(current, overdue)
-        return gain, self.versions[target]
-
     def deadline_cohorts(self, exposures):
         cohorts = {}
         for aid, (_, due) in exposures:
@@ -64,42 +61,56 @@ class PackageChoices:
         prefixes = list(accumulate((cohorts[due] for due in days), or_, initial=0))
         return days, prefixes
 
-    def overdue_risks(self, mask):
-        previous_mask, previous_deltas = self.latest_profile
-        deltas = previous_deltas.copy()
-        changed = mask ^ previous_mask
-        while changed:
-            bit = changed & -changed
-            changed ^= bit
-            _, spans, weight = self.contributions[bit.bit_length() - 1]
-            premium = (4 if mask & bit else -4) * weight
+    def sample(self):
+        released = [index for index in range(len(self.versions)) if self.available & (1 << index)]
+        if len(released) <= 64:
+            return released
+        drops = sorted(released, key=lambda index: (self.deltas[index], -index))[:24]
+        spread = [released[step * (len(released) - 1) // 23] for step in range(24)]
+        return sorted(set(released[-16:] + drops + spread))
+
+    def score(self, profiles):
+        """Score at most 65 targets per profile, including one guaranteed closer."""
+        sample = self.sample()
+        fallback = {current: self.closing(current).bit_length() - 1 for current, _ in profiles}
+        points = sorted(set(sample) | fallback.keys() | set(fallback.values()))
+        columns = {point: index for index, point in enumerate(points)}
+        sample_bits = [(point, 1 << point, columns[point]) for point in sample]
+
+        # Pack one risk per 32-bit field. Within the supported volume,
+        # a package's risk before deployment criticality is at most 3,000,000.
+        # This lets Python sum whole vectors of advisory contributions at once.
+        ones = [((1 << (32 * i)) - 1) // ((1 << 32) - 1) for i in range(len(points) + 1)]
+        base, premiums = 0, []
+        for _, spans, weight in self.contributions:
+            pattern = 0
             for left, right in spans:
-                deltas[left] += premium
-                deltas[right] -= premium
-        self.latest_profile = mask, deltas
+                first = bisect_left(points, left)
+                last = bisect_left(points, right, lo=first)
+                pattern |= ones[last] ^ ones[first]
+            contribution = pattern * weight
+            base += contribution
+            premiums.append(4 * contribution)
 
-        # All versions between consecutive boundaries have equal risk. Group
-        # those versions into bitsets so each installation can reuse the profile.
-        boundaries, risks, masks = [0], [], {}
-        risk = deltas[0]
-        for stop in range(1, len(deltas)):
-            if deltas[stop] or stop == len(deltas) - 1:
-                start = boundaries[-1]
-                versions = ((1 << stop) - 1) ^ ((1 << start) - 1)
-                masks[risk] = masks.get(risk, 0) | versions
-                risks.append(risk)
-                boundaries.append(stop)
-                risk += deltas[stop]
-        return boundaries, risks, sorted(masks.items())
-
-    def best_index(self, current, overdue):
-        allowed = self.closing(current)
-        boundaries, risks, ranking = self.profile(overdue)
-        current_risk = risks[bisect_right(boundaries, current) - 1]
-        for risk, versions in ranking:
-            available = allowed & versions
-            if available:
-                return current_risk - risk, available.bit_length() - 1
+        size = 4 * len(points)
+        unpack = Struct(f"<{len(points)}I").unpack
+        previous, packed = 0, base
+        for current, overdue in sorted(profiles, key=lambda key: (key[1], key[0])):
+            changed = overdue ^ previous
+            while changed:
+                bit = changed & -changed
+                changed ^= bit
+                premium = premiums[bit.bit_length() - 1]
+                packed += premium if overdue & bit else -premium
+            previous = overdue
+            risks = unpack(packed.to_bytes(size, "little"))
+            current_risk = risks[columns[current]]
+            allowed = self.closing(current)
+            gains = {point: current_risk - risks[column]
+                     for point, bit, column in sample_bits if allowed & bit}
+            target = fallback[current]
+            gains[target] = current_risk - risks[columns[target]]
+            yield (current, overdue), gains
 
 
 def eligible_pairs(fleet, weekday=None):
@@ -109,63 +120,183 @@ def eligible_pairs(fleet, weekday=None):
             continue
         for name, opened in deployment.open.items():
             if name not in fleet.patch_choices:
-                fleet.patch_choices[name] = PackageChoices(fleet.releases[name], fleet.by_package[name])
+                fleet.patch_choices[name] = PackageChoices(
+                    fleet.releases[name], fleet.by_package[name], fleet.yanked[name])
             yield ident, deployment, name, opened, fleet.patch_choices[name]
+
+
+def plain_candidates(fleet, day):
+    cached = fleet.patch_rank
+    if cached is None or not cached[0] <= day <= cached[1]:
+        candidates = []
+        profiles = {}
+        valid_through = float("inf")
+        for ident, dep, name, opened, choices in eligible_pairs(fleet):
+            if name[0] != "plain":
+                continue
+            current, overdue, next_deadline = profile(dep, name, opened, choices, day)
+            if not choices.closing(current):
+                continue
+            valid_through = min(valid_through, next_deadline)
+            members = profiles.setdefault(name, {}).setdefault((current, overdue), [])
+            members.append((ident, dep.settings["criticality"]))
+        for name, rows in profiles.items():
+            choices = fleet.patch_choices[name]
+            for key, gains in choices.score(rows):
+                gain, index = max((gain, index) for index, gain in gains.items())
+                candidates.extend((-gain * criticality, ident, name, choices.versions[index])
+                                  for ident, criticality in rows[key])
+        candidates.sort()
+        by_weekday = [[] for _ in range(7)]
+        for loss, ident, name, target in candidates:
+            row = loss, ident, name, target
+            for weekday in fleet.deployments[ident].settings["windows"]:
+                by_weekday[weekday].append(row)
+        cached = fleet.patch_rank = day, valid_through, by_weekday
+
+    return (row for row in cached[2][day % 7] if not fleet.deployments[row[1]].frozen(day))
+
+
+def profile(dep, name, opened, choices, day):
+    previous = dep.patch_targets.get(name)
+    if previous is None or previous[0] is not choices:
+        deadlines, prefixes = choices.cohorts(tuple(opened.items()))
+        previous = dep.patch_targets[name] = choices, deadlines, prefixes
+    _, deadlines, prefixes = previous
+    age = bisect_left(deadlines, day)
+    following = deadlines[age] if age < len(deadlines) else float("inf")
+    return choices.indices[order(name[0], dep.packages[name])], prefixes[age], following
+
+
+class SharedChoices:
+    def __init__(self, choices, profiles):
+        self.choices = choices
+        self.remaining = {}
+        self.purchased = set()
+        self.targets = {}
+        self.fallbacks = {}
+        for key, gains in choices.score(profiles):
+            members = profiles[key]
+            weight = sum(criticality for _, criticality in members)
+            benefits = {index: gain * weight for index, gain in gains.items() if gain >= 0}
+            self.remaining[key] = members, benefits
+            for index, gain in benefits.items():
+                target = self.targets.setdefault(index, [0, 0, set()])
+                target[0] += gain
+                target[1] += len(members)
+                target[2].add(key)
+            if not benefits:
+                self.fallbacks[key] = max((gain * weight, index) for index, gain in gains.items())
+
+    def next(self):
+        if self.targets:
+            gain, _, index = max((gain, count, index)
+                                 for index, (gain, count, _) in self.targets.items())
+            return -gain, index, None
+        if self.fallbacks:
+            (gain, index), key = max((option, key) for key, option in self.fallbacks.items())
+            return -gain, index, key
+
+    def choose(self, index, fallback):
+        selected = []
+        if fallback is None:
+            keys = tuple(self.targets[index][2])
+        else:
+            keys = (fallback,)
+            del self.fallbacks[fallback]
+        for key in keys:
+            members, benefits = self.remaining.pop(key)
+            selected.extend(ident for ident, _ in members)
+            for index, gain in benefits.items():
+                target = self.targets[index]
+                target[0] -= gain
+                target[1] -= len(members)
+                target[2].remove(key)
+                if not target[2]:
+                    del self.targets[index]
+        return sorted(selected)
 
 
 def upgrades(fleet, day, slots):
     if slots == 0:
         return []
+    plain = iter(plain_candidates(fleet, day))
+    candidate = next(plain, None)
+    profiles = {}
+    for ident, dep, name, opened, choices in eligible_pairs(fleet, day % 7):
+        if name[0] == "plain" or dep.frozen(day):
+            continue
+        current, overdue, _ = profile(dep, name, opened, choices, day)
+        if choices.closing(current):
+            members = profiles.setdefault(name, {}).setdefault((current, overdue), [])
+            members.append((ident, dep.settings["criticality"]))
+    groups = {name: SharedChoices(fleet.patch_choices[name], rows) for name, rows in profiles.items()}
+    heap = []
 
-    cached = fleet.patch_rank
-    if cached is None or not cached[0] <= day <= cached[1]:
-        candidates = []
-        valid_through = float("inf")
-        for ident, dep, name, opened, choices in eligible_pairs(fleet):
-            installed = dep.packages[name]
-            if not choices.closing(choices.indices[installed]):
-                continue
-            previous = dep.patch_targets.get(name)
-            if previous is None or previous[0] is not choices:
-                deadlines, prefixes = choices.cohorts(tuple(opened.items()))
-                previous = dep.patch_targets[name] = choices, deadlines, prefixes
-            _, deadlines, prefixes = previous
-            age = bisect_left(deadlines, day)
-            next_deadline = deadlines[age] if age < len(deadlines) else float("inf")
-            gain, target = choices.best(installed, prefixes[age])
-            valid_through = min(valid_through, next_deadline)
-            candidates.append((-gain * dep.settings["criticality"], ident, name, target))
-        candidates.sort()
-        by_weekday = [[] for _ in range(7)]
-        for _, ident, name, target in candidates:
-            row = ident, name, target
-            for weekday in fleet.deployments[ident].settings["windows"]:
-                by_weekday[weekday].append(row)
-        cached = fleet.patch_rank = day, valid_through, by_weekday
+    def enqueue(name):
+        option = groups[name].next()
+        if option is not None:
+            loss, index, fallback = option
+            heappush(heap, (loss, name, index, fallback))
 
-    return [{"deployment_id": ident, "package": name, "version": target}
-            for ident, name, target in cached[2][day % 7][:slots]]
+    for name in groups:
+        enqueue(name)
+    result = []
+    while slots:
+        if candidate is not None and (not heap or candidate[0] < heap[0][0]):
+            _, ident, name, target = candidate
+            deployments = [ident]
+            candidate = next(plain, None)
+            slots -= 1
+        elif heap:
+            _, name, index, fallback = heappop(heap)
+            group = groups[name]
+            target = group.choices.versions[index]
+            deployments = group.choose(index, fallback)
+            if index not in group.purchased:
+                slots -= 1
+                group.purchased.add(index)
+            if slots:
+                enqueue(name)
+        else:
+            break
+        result.extend({"deployment_id": ident, "ecosystem": name[0], "package": name[1],
+                       "version": target} for ident in deployments)
+    return result
 
 
-def validate_saved(fleet, day, slots, saved):
-    require(type(saved) is list and len(saved) <= slots, "Invalid stored upgrades")
+def validate_saved(fleet, day, slots, saved, legacy=False):
+    require(type(saved) is list, "Invalid stored upgrades")
     selected = set()
+    charged = set()
+    plain_slots = 0
     for upgrade in saved:
-        fields(upgrade, ("deployment_id", "package", "version"))
-        ident, package, version = (upgrade[k] for k in ("deployment_id", "package", "version"))
-        require(all(type(item) is str for item in (ident, package, version)),
+        fields(upgrade, ("deployment_id", "package", "version") if legacy else
+               ("deployment_id", "ecosystem", "package", "version"))
+        ident = upgrade["deployment_id"]
+        package = package_key(upgrade)
+        require(type(ident) is str and type(package[1]) is str and package[0] in ECOSYSTEMS,
                 "Invalid stored upgrade")
         dep = fleet.deployments.get(ident)
-        require(dep is not None and day % 7 in dep.settings["windows"], "Invalid stored window")
+        require(dep is not None and day % 7 in dep.settings["windows"] and not dep.frozen(day),
+                "Invalid stored window")
         release = fleet.releases.get(package, {})
         installed = dep.packages.get(package)
-        require(installed is not None and version in release and release[version] > release[installed],
+        target = version(package[0], upgrade["version"])
+        require(installed is not None and target in release and target not in fleet.yanked[package]
+                and target > order(package[0], installed),
                 "Invalid stored target")
         require((ident, package) not in selected, "Duplicate stored upgrade")
         selected.add((ident, package))
-    if len(saved) < slots:
+        if package[0] == "plain":
+            plain_slots += 1
+        else:
+            charged.add((package, target))
+    used = plain_slots + len(charged)
+    require(used <= slots, "Invalid stored slot count")
+    if used < slots:
         for ident, dep, name, _, choices in eligible_pairs(fleet, day % 7):
-            if (ident, name) not in selected:
-                require(not choices.closing(choices.indices[dep.packages[name]]),
+            if (ident, name) not in selected and not dep.frozen(day):
+                require(not choices.closing(choices.indices[order(name[0], dep.packages[name])]),
                         "Stored plan has an unfilled actionable slot")
     return saved

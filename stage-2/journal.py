@@ -12,8 +12,10 @@ import validation as check
 
 BLOCK_BYTES = 1024 * 1024
 TEXT_BYTES = 4 * BLOCK_BYTES
-TEXT = "exposure-stage-1-journal"
-PACKED = "exposure-stage-1-journal-zlib"
+LEGACY_TEXT = "exposure-stage-1-journal"
+LEGACY_PACKED = "exposure-stage-1-journal-zlib"
+TEXT = "exposure-stage-2-journal"
+PACKED = "exposure-stage-2-journal-zlib"
 LEGACY_HEADER = re.compile(rb'^\{"format":"exposure-stage-1-journal","sha256":"([0-9a-f]{64})","initial":')
 EVENT_BOUNDARY = re.compile(rb'\],(?=\["(?:feed|scanner|ops)",)')
 
@@ -108,12 +110,12 @@ def read(payload):
     check.fields(document, ("format", "sha256", "initial", "journal"))
     format_name, digest, initial, entries = (document[k] for k in
                                              ("format", "sha256", "initial", "journal"))
-    check.require(format_name in (TEXT, PACKED) and type(digest) is str
+    check.require(format_name in (TEXT, PACKED, LEGACY_TEXT, LEGACY_PACKED) and type(digest) is str
                   and re.fullmatch(r"[0-9a-f]{64}", digest)
                   and type(entries) is list, "Invalid export format")
     if initial is not None:
         check.reset(initial)
-    if format_name == PACKED:
+    if format_name in (PACKED, LEGACY_PACKED):
         check.require(all(type(block) is str for block in entries), "Invalid journal block")
         check.require(hmac.compare_digest(digest, checksum(check.encode(initial), check.encode(entries))),
                       "Invalid export checksum")

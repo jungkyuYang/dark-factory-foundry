@@ -1,12 +1,13 @@
 """Materialized fleet state rebuilt from the durable request journal."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
 
 import planner
-from validation import conflict, missing, version_number
+from validation import conflict, missing, package_key
+from versions import HIGHEST, LOWEST, order
 
 
 def deadline(severity):
@@ -19,10 +20,9 @@ def deadline(severity):
     return 180
 
 
-def merged_ranges(ranges):
-    end_of_versions = 10**27
-    intervals = sorted((0 if r["introduced"] is None else version_number(r["introduced"]),
-                        end_of_versions if r["fixed"] is None else version_number(r["fixed"]))
+def merged_ranges(kind, ranges):
+    intervals = sorted((LOWEST if r["introduced"] is None else order(kind, r["introduced"]),
+                        HIGHEST if r["fixed"] is None else order(kind, r["fixed"]))
                        for r in ranges)
     merged = []
     for start, end in intervals:
@@ -42,11 +42,13 @@ class Advisory:
     @classmethod
     def publish(cls, body):
         view = {key: value for key, value in body.items() if key != "day"}
+        view["ecosystem"] = package_key(body)[0]
         view.update(published_day=body["day"], exploited_day=None)
-        return cls(view, merged_ranges(view["ranges"]), deadline(view["severity"]))
+        return cls(view, merged_ranges(view["ecosystem"], view["ranges"]),
+                   deadline(view["severity"]))
 
     def covers(self, version):
-        index = bisect_right(self.ranges, (version, 10**27)) - 1
+        index = bisect_right(self.ranges, (version, HIGHEST)) - 1
         return index >= 0 and version < self.ranges[index][1]
 
     @property
@@ -63,11 +65,26 @@ class Deployment:
     # advisory id -> (opened day, fix-by day), for each package in inventory
     open: dict = field(default_factory=dict)
     patch_targets: dict = field(default_factory=dict)
+    freezes: list = field(default_factory=list)
 
     def view(self):
         return {**self.settings, "last_scan_day": self.last_scan_day,
-                "packages": [{"package": package, "version": version}
-                             for package, version in sorted(self.packages.items())]}
+                "packages": [{"ecosystem": kind, "package": package, "version": version}
+                             for (kind, package), version in sorted(self.packages.items())]}
+
+    def frozen(self, day):
+        index = bisect_right(self.freezes, (day, float("inf"))) - 1
+        return index >= 0 and day <= self.freezes[index][1]
+
+    def freeze(self, start, end):
+        first = bisect_left(self.freezes, (start,))
+        if first and self.freezes[first - 1][1] >= start - 1:
+            first -= 1
+            start = self.freezes[first][0]
+        stop = bisect_right(self.freezes, (end + 1, float("inf")), lo=first)
+        if stop > first:
+            end = max(end, self.freezes[stop - 1][1])
+        self.freezes[first:stop] = [(start, end)]
 
 
 class ExposureTotals:
@@ -108,6 +125,7 @@ class Fleet:
         self.advisories = {}
         self.by_package = defaultdict(dict)
         self.releases = {}
+        self.yanked = defaultdict(set)
         self.planned = set()
         self.tokens = {}
         self.active_tokens = {}
@@ -140,21 +158,21 @@ class Fleet:
         return dep
 
     def covering(self, package, version):
+        number = order(package[0], version)
         cached = self.coverage[package]
-        if version not in cached:
-            number = self.releases[package][version]
+        if number not in cached:
             coverage = tuple((aid, adv.interval)
                              for aid, adv in self.by_package[package].items()
                              if adv.covers(number))
-            cached[version] = self.coverage_sets[package].setdefault(coverage, coverage)
-        return cached[version]
+            cached[number] = self.coverage_sets[package].setdefault(coverage, coverage)
+        return cached[number]
 
     def scan(self, ident, inventory, day):
         if day < self.day:
             conflict("stale_time", "Day precedes the latest accepted day")
         dep = self.deployments[ident]
         for name, version in inventory.items():
-            if version not in self.releases.get(name, ()):
+            if order(name[0], version) not in self.releases.get(name, ()):
                 conflict("unknown_release", "Scanned package version is not released")
         opened = {}
         for name, version in inventory.items():
@@ -209,41 +227,57 @@ class Fleet:
             conflict("already_exists", "Advisory already exists")
         advisory = Advisory.publish(body)
         self.advisories[ident] = advisory
-        package = body["package"]
+        package = package_key(body)
         self.by_package[package][ident] = advisory
         self.coverage.pop(package, None)
         self.coverage_sets.pop(package, None)
         day = body["day"]
         dates = day, day + advisory.interval
-        releases = self.releases.get(package, {})
         for dep in self.deployments.values():
             version = dep.packages.get(package)
-            if version is not None and advisory.covers(releases[version]):
+            if version is not None and advisory.covers(order(package[0], version)):
                 dep.open.setdefault(package, {})[ident] = dates
                 self.exposure_delta(ident, dates[1], dep.settings["criticality"], 1)
         return advisory.view
 
-    def write(self, action, ident, body, saved_plan=None):
+    def write(self, action, ident, body, saved_plan=None, caller=None):
         day = body["day"]
         if day < self.day:
             conflict("stale_time", "Day precedes the latest accepted day")
-        status, answer = getattr(self, f"write_{action}")(ident, body, saved_plan)
-        if action in ("release", "publish", "exploit", "change"):
+        if action == "freeze":
+            self.deployment(body["deployment_id"], caller).freeze(body["from"], body["until"])
+            status, answer = 201, {"freeze": body}
+        else:
+            status, answer = getattr(self, f"write_{action}")(ident, body, saved_plan)
+        if action in ("release", "publish", "exploit", "change", "yank"):
             self.patch_rank = None
-        if action in ("release", "publish"):
-            self.patch_choices.pop(body["package"], None)
+        if action in ("release", "publish", "yank"):
+            self.patch_choices.pop(package_key(body), None)
         if action == "exploit":
-            self.patch_choices.pop(self.advisories[ident].view["package"], None)
+            self.patch_choices.pop(package_key(self.advisories[ident].view), None)
         self.advance(day)
         return status, answer
 
     def write_release(self, ident, body, saved_plan):
-        versions = self.releases.setdefault(body["package"], {})
+        package = package_key(body)
+        versions = self.releases.setdefault(package, {})
         version = body["version"]
-        if version in versions:
+        number = order(package[0], version)
+        if number in versions:
             conflict("already_released", "Version is already released")
-        versions[version] = version_number(version)
-        return 201, {"release": body}
+        versions[number] = version
+        return 201, {"release": dict(body, ecosystem=package[0])}
+
+    def write_yank(self, ident, body, saved_plan):
+        package = package_key(body)
+        number = order(package[0], body["version"])
+        released = self.releases.get(package, {}).get(number)
+        if released is None:
+            conflict("unknown_release", "Version is not released")
+        if number in self.yanked[package]:
+            conflict("already_yanked", "Version is already yanked")
+        self.yanked[package].add(number)
+        return 200, {"yank": dict(body, ecosystem=package[0], version=released)}
 
     def write_publish(self, ident, body, saved_plan):
         return 201, {"advisory": self.publish(body)}
@@ -252,7 +286,7 @@ class Fleet:
         advisory = self.advisories[ident]
         if advisory.view["exploited_day"] is not None:
             conflict("already_exploited", "Advisory is already flagged exploited")
-        package = advisory.view["package"]
+        package = package_key(advisory.view)
         for dep in self.deployments.values():
             dates = dep.open.get(package, {}).get(ident)
             if dates is not None:
@@ -262,7 +296,7 @@ class Fleet:
         return 200, {"advisory": advisory.view}
 
     def write_scan(self, ident, body, saved_plan):
-        inventory = {row["package"]: row["version"] for row in body["packages"]}
+        inventory = {package_key(row): row["version"] for row in body["packages"]}
         dep = self.scan(ident, inventory, body["day"])
         return 200, {"deployment": dep.view()}
 
@@ -299,7 +333,7 @@ class Fleet:
         self.planned.add(day)
         return 201, {"plan": {**body, "upgrades": upgrades}}
 
-    def exposures(self, caller, deployment_id, limit, after):
+    def exposures(self, caller, deployment_id, limit, after, ecosystem):
         if deployment_id is None:
             start = bisect_right(self.deployment_ids, after[0])
             if start and self.deployment_ids[start - 1] == after[0]:
@@ -314,12 +348,14 @@ class Fleet:
             if ident < after[0] or (caller[0] == "team" and dep.settings["team_id"] != caller[1]):
                 continue
             entries = sorted((aid, package, dates) for package, held in dep.open.items()
+                             if ecosystem is None or package[0] == ecosystem
                              for aid, dates in held.items()
                              if ident != after[0] or aid > after[1])
             for aid, package, (opened, due) in entries:
                 if len(rows) == limit:
                     return {"exposures": rows, "has_more": True}
-                rows.append({"deployment_id": ident, "advisory_id": aid, "package": package,
+                rows.append({"deployment_id": ident, "advisory_id": aid, "package": package[1],
+                             "ecosystem": package[0],
                              "version": dep.packages[package], "opened_day": opened,
                              "fix_by": due, "overdue": self.day > due,
                              "exploited": self.advisories[aid].view["exploited_day"] is not None})
