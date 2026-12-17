@@ -1,0 +1,177 @@
+"""Stage 1 request grammar and error responses."""
+
+import json
+import re
+
+
+class Refusal(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.body = {"error": {"code": code, "message": message}}
+
+
+def require(condition, message):
+    if not condition:
+        raise Refusal(422, "validation_failed", message)
+
+
+def missing():
+    raise Refusal(404, "not_found", "Resource not found")
+
+
+def conflict(code, message):
+    raise Refusal(409, code, message)
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+
+
+def decode(raw):
+    def object_fields(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "Duplicate JSON field")
+        return result
+
+    def constant(_):
+        require(False, "Expected a JSON value")
+
+    try:
+        return json.loads(raw, object_pairs_hook=object_fields, parse_constant=constant)
+    except (ValueError, RecursionError):
+        require(False, "Malformed JSON")
+
+
+IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def text(pattern, value, field):
+    require(matches(pattern, value), f"Invalid {field}")
+
+
+def version_number(value):
+    # Padding each component to nine digits gives an exact, sortable integer.
+    major, minor, patch = map(int, value.split("."))
+    return major * 10**18 + minor * 10**9 + patch
+
+
+def integer(value, field, low, high=None):
+    require(type(value) is int and value >= low and (high is None or value <= high),
+            f"Invalid {field}")
+
+
+def fields(body, required, optional=()):
+    require(isinstance(body, dict) and set(required) <= body.keys()
+            and body.keys() <= set(required).union(optional), "Unexpected or missing fields")
+
+
+def token(value):
+    require(isinstance(value, str) and bool(value), "Expected a non-empty token")
+
+
+def settings(body):
+    if "criticality" in body:
+        integer(body["criticality"], "criticality", 1, 5)
+    if "windows" in body:
+        windows = body["windows"]
+        require(type(windows) is list and 1 <= len(windows) <= 7, "Invalid windows")
+        for window in windows:
+            integer(window, "window", 0, 6)
+        require(len(windows) == len(set(windows)), "Duplicate windows")
+
+
+def reset(body):
+    fields(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
+    require(type(body["teams"]) is list and type(body["deployments"]) is list,
+            "Expected team and deployment lists")
+    tokens = [body[key] for key in ("feed_token", "scanner_token", "ops_token")]
+    teams = set()
+    for team in body["teams"]:
+        fields(team, ("team_id", "token"))
+        ident = team["team_id"]
+        text(IDENTIFIER, ident, "team_id")
+        require(ident not in teams, "Duplicate team_id")
+        teams.add(ident)
+        tokens.append(team["token"])
+    for value in tokens:
+        token(value)
+    require(len(tokens) == len(set(tokens)), "Duplicate token")
+    deployments = set()
+    for deployment in body["deployments"]:
+        fields(deployment, ("deployment_id", "team_id", "criticality", "windows"))
+        ident = deployment["deployment_id"]
+        text(IDENTIFIER, ident, "deployment_id")
+        text(IDENTIFIER, deployment["team_id"], "team_id")
+        require(deployment["team_id"] in teams, "Unknown team_id")
+        require(ident not in deployments, "Duplicate deployment_id")
+        deployments.add(ident)
+        settings(deployment)
+
+
+def advisory(body):
+    text(IDENTIFIER, body["advisory_id"], "advisory_id")
+    text(PACKAGE, body["package"], "package")
+    integer(body["severity"], "severity", 0, 100)
+    integer(body["likelihood"], "likelihood", 0, 1000)
+    ranges = body["ranges"]
+    require(type(ranges) is list and 1 <= len(ranges) <= 10, "Invalid ranges")
+    for interval in ranges:
+        fields(interval, ("introduced", "fixed"))
+        start, end = interval["introduced"], interval["fixed"]
+        for bound in (start, end):
+            if bound is not None:
+                text(VERSION, bound, "version")
+        require(start is None or end is None or version_number(start) < version_number(end),
+                "Range must have increasing bounds")
+
+
+def scan(packages):
+    require(type(packages) is list, "Expected a package list")
+    seen = set()
+    for package in packages:
+        fields(package, ("package", "version"))
+        name = package["package"]
+        text(PACKAGE, name, "package")
+        text(VERSION, package["version"], "version")
+        require(name not in seen, "Duplicate scanned package")
+        seen.add(name)
+
+
+def write(action, body):
+    if action == "release":
+        fields(body, ("day", "package", "version"))
+        text(PACKAGE, body["package"], "package")
+        text(VERSION, body["version"], "version")
+    elif action == "publish":
+        fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"))
+        advisory(body)
+    elif action == "exploit":
+        fields(body, ("day",))
+    elif action == "scan":
+        fields(body, ("day", "packages"))
+        scan(body["packages"])
+    elif action == "change":
+        fields(body, ("day",), ("criticality", "windows"))
+        require(len(body) > 1, "Expected a deployment change")
+        settings(body)
+    elif action == "plan":
+        fields(body, ("day", "slots"))
+        integer(body["slots"], "slots", 0, 1000)
+    elif action == "rotate":
+        fields(body, ("day", "token"), ("role", "team_id"))
+        require(len(body) == 3, "Expected exactly one token owner")
+        token(body["token"])
+        if "role" in body:
+            require(body["role"] in ("feed", "scanner"), "Invalid role")
+        else:
+            text(IDENTIFIER, body["team_id"], "team_id")
+    else:
+        raise ValueError("Unknown write action")
+    integer(body["day"], "day", 0)
