@@ -1,8 +1,9 @@
 """Independent upgrade choices under a single fleet-wide slot cap."""
 
-from bisect import bisect_left
-from itertools import accumulate
+from bisect import bisect_left, bisect_right
 from functools import lru_cache
+from itertools import accumulate
+from operator import or_
 
 from validation import fields, require
 
@@ -14,6 +15,7 @@ class PackageChoices:
         numbers = [releases[version] for version in self.versions]
         self.all_versions = (1 << len(numbers)) - 1
         self.advisories = {}
+        self.bits = {}
         self.deltas = [0] * (len(numbers) + 1)
         for aid, advisory in advisories.items():
             spans = []
@@ -26,13 +28,15 @@ class PackageChoices:
                     affected |= ((1 << right) - 1) ^ ((1 << left) - 1)
                     self.deltas[left] += weight
                     self.deltas[right] -= weight
+            self.bits[aid] = 1 << len(self.advisories)
             self.advisories[aid] = affected, spans, weight
-        self.risks = list(accumulate(self.deltas))
-        self.ranking = sorted(range(len(numbers)), key=lambda i: (self.risks[i], -i))
+        self.contributions = list(self.advisories.values())
         self.affected = set(mask for mask, _, _ in self.advisories.values())
         self.options = {}
+        self.latest_profile = 0, self.deltas
         self.profile = lru_cache(maxsize=16)(self.overdue_risks)
         self.target = lru_cache(maxsize=512)(self.best_index)
+        self.cohorts = lru_cache(maxsize=64)(self.deadline_cohorts)
 
     def closing(self, current):
         if current not in self.options:
@@ -52,29 +56,50 @@ class PackageChoices:
         gain, target = self.target(current, overdue)
         return gain, self.versions[target]
 
-    def overdue_risks(self, overdue):
-        deltas = self.deltas.copy()
-        for aid in overdue:
-            _, spans, weight = self.advisories[aid]
-            premium = 4 * weight
+    def deadline_cohorts(self, exposures):
+        cohorts = {}
+        for aid, (_, due) in exposures:
+            cohorts[due] = cohorts.get(due, 0) | self.bits[aid]
+        days = sorted(cohorts)
+        prefixes = list(accumulate((cohorts[due] for due in days), or_, initial=0))
+        return days, prefixes
+
+    def overdue_risks(self, mask):
+        previous_mask, previous_deltas = self.latest_profile
+        deltas = previous_deltas.copy()
+        changed = mask ^ previous_mask
+        while changed:
+            bit = changed & -changed
+            changed ^= bit
+            _, spans, weight = self.contributions[bit.bit_length() - 1]
+            premium = (4 if mask & bit else -4) * weight
             for left, right in spans:
                 deltas[left] += premium
                 deltas[right] -= premium
-        deltas.pop()
-        return list(accumulate(deltas))
+        self.latest_profile = mask, deltas
+
+        # All versions between consecutive boundaries have equal risk. Group
+        # those versions into bitsets so each installation can reuse the profile.
+        boundaries, risks, masks = [0], [], {}
+        risk = deltas[0]
+        for stop in range(1, len(deltas)):
+            if deltas[stop] or stop == len(deltas) - 1:
+                start = boundaries[-1]
+                versions = ((1 << stop) - 1) ^ ((1 << start) - 1)
+                masks[risk] = masks.get(risk, 0) | versions
+                risks.append(risk)
+                boundaries.append(stop)
+                risk += deltas[stop]
+        return boundaries, risks, sorted(masks.items())
 
     def best_index(self, current, overdue):
         allowed = self.closing(current)
-        if not overdue:
-            target = next(i for i in self.ranking if allowed & (1 << i))
-            return self.risks[current] - self.risks[target], target
-        risks = self.profile(overdue)
-        available = allowed.to_bytes((len(risks) + 7) // 8, "little")
-        best_risk, target = None, None
-        for i, risk in enumerate(risks):
-            if available[i >> 3] & (1 << (i & 7)) and (best_risk is None or risk <= best_risk):
-                best_risk, target = risk, i
-        return risks[current] - best_risk, target
+        boundaries, risks, ranking = self.profile(overdue)
+        current_risk = risks[bisect_right(boundaries, current) - 1]
+        for risk, versions in ranking:
+            available = allowed & versions
+            if available:
+                return current_risk - risk, available.bit_length() - 1
 
 
 def eligible_pairs(fleet, weekday=None):
@@ -101,17 +126,13 @@ def upgrades(fleet, day, slots):
             if not choices.closing(choices.indices[installed]):
                 continue
             previous = dep.patch_targets.get(name)
-            if previous is None or previous[0] is not choices or not previous[1] <= day <= previous[2]:
-                overdue = []
-                next_deadline = float("inf")
-                for aid, (_, due) in opened.items():
-                    if day > due:
-                        overdue.append(aid)
-                    elif due < next_deadline:
-                        next_deadline = due
-                gain, target = choices.best(installed, tuple(sorted(overdue)))
-                previous = dep.patch_targets[name] = choices, day, next_deadline, gain, target
-            _, _, next_deadline, gain, target = previous
+            if previous is None or previous[0] is not choices:
+                deadlines, prefixes = choices.cohorts(tuple(opened.items()))
+                previous = dep.patch_targets[name] = choices, deadlines, prefixes
+            _, deadlines, prefixes = previous
+            age = bisect_left(deadlines, day)
+            next_deadline = deadlines[age] if age < len(deadlines) else float("inf")
+            gain, target = choices.best(installed, prefixes[age])
             valid_through = min(valid_through, next_deadline)
             candidates.append((-gain * dep.settings["criticality"], ident, name, target))
         candidates.sort()

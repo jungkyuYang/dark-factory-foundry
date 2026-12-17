@@ -3,7 +3,7 @@
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
-from itertools import accumulate
+from heapq import heappop, heappush
 
 import planner
 from validation import conflict, missing, version_number
@@ -70,6 +70,37 @@ class Deployment:
                              for package, version in sorted(self.packages.items())]}
 
 
+class ExposureTotals:
+    """Maintain risk and count deltas by the first overdue day."""
+
+    def __init__(self):
+        self.day = self.open = self.exploited = self.overdue = self.risk = 0
+        self.pending = {}
+        self.days = []
+
+    def adjust(self, due, count, exploited, weight):
+        self.open += count
+        self.exploited += exploited
+        self.risk += weight
+        if due < self.day:
+            self.overdue += count
+            self.risk += 4 * weight
+        else:
+            if due not in self.pending:
+                self.pending[due] = [0, 0]
+                heappush(self.days, due)
+            bucket = self.pending[due]
+            bucket[0] += count
+            bucket[1] += weight
+
+    def advance(self, day):
+        self.day = day
+        while self.days and self.days[0] < day:
+            count, weight = self.pending.pop(heappop(self.days))
+            self.overdue += count
+            self.risk += 4 * weight
+
+
 class Fleet:
     def __init__(self, initial):
         self.day = 0
@@ -82,10 +113,9 @@ class Fleet:
         self.active_tokens = {}
         self.used_tokens = set()
         self.coverage = defaultdict(dict)
-        self.cached_summary = None
+        self.totals = ExposureTotals()
         self.patch_choices = {}
         self.patch_rank = None
-        self.risk_profiles = {}
         if initial is not None:
             for role in ("ops", "feed", "scanner"):
                 self.assign_token((role, ""), initial[f"{role}_token"])
@@ -135,16 +165,35 @@ class Fleet:
                          for aid, interval in self.covering(name, version)}
             if exposures:
                 opened[name] = exposures
+        criticality = dep.settings["criticality"]
+        for name, previous in dep.open.items():
+            current = opened.get(name, {})
+            if previous is not current:
+                for aid in previous.keys() - current.keys():
+                    self.exposure_delta(aid, previous[aid][1], criticality, -1)
+        for name, current in opened.items():
+            previous = dep.open.get(name, {})
+            if previous is not current:
+                for aid in current.keys() - previous.keys():
+                    self.exposure_delta(aid, current[aid][1], criticality, 1)
         dep.open = opened
         dep.patch_targets = {name: target for name, target in dep.patch_targets.items()
                              if dep.packages.get(name) == inventory.get(name) and name in opened}
         dep.packages = inventory
         dep.last_scan_day = day
-        self.cached_summary = None
         self.patch_rank = None
-        self.risk_profiles.pop(ident, None)
-        self.day = day
+        self.advance(day)
         return dep
+
+    def exposure_delta(self, aid, due, criticality, count):
+        advisory = self.advisories[aid]
+        flagged = advisory.view["exploited_day"] is not None
+        self.totals.adjust(due, count, count if flagged else 0,
+                           criticality * advisory.weight * count)
+
+    def advance(self, day):
+        self.day = day
+        self.totals.advance(day)
 
     def publish(self, body):
         ident = body["advisory_id"]
@@ -162,6 +211,7 @@ class Fleet:
             version = dep.packages.get(package)
             if version is not None and advisory.covers(releases[version]):
                 dep.open.setdefault(package, {})[ident] = dates
+                self.exposure_delta(ident, dates[1], dep.settings["criticality"], 1)
         return advisory.view
 
     def write(self, action, ident, body, saved_plan=None):
@@ -169,17 +219,13 @@ class Fleet:
         if day < self.day:
             conflict("stale_time", "Day precedes the latest accepted day")
         status, answer = getattr(self, f"write_{action}")(ident, body, saved_plan)
-        if day != self.day or action in ("publish", "exploit", "change"):
-            self.cached_summary = None
         if action in ("release", "publish", "exploit", "change"):
             self.patch_rank = None
         if action in ("release", "publish"):
             self.patch_choices.pop(body["package"], None)
         if action == "exploit":
             self.patch_choices.pop(self.advisories[ident].view["package"], None)
-        if action in ("publish", "exploit"):
-            self.risk_profiles.clear()
-        self.day = day
+        self.advance(day)
         return status, answer
 
     def write_release(self, ident, body, saved_plan):
@@ -197,6 +243,12 @@ class Fleet:
         advisory = self.advisories[ident]
         if advisory.view["exploited_day"] is not None:
             conflict("already_exploited", "Advisory is already flagged exploited")
+        package = advisory.view["package"]
+        for dep in self.deployments.values():
+            dates = dep.open.get(package, {}).get(ident)
+            if dates is not None:
+                weight = 9 * advisory.view["severity"] * dep.settings["criticality"]
+                self.totals.adjust(dates[1], 0, 1, weight)
         advisory.view = dict(advisory.view, exploited_day=body["day"])
         return 200, {"advisory": advisory.view}
 
@@ -207,6 +259,11 @@ class Fleet:
 
     def write_change(self, ident, body, saved_plan):
         dep = self.deployments[ident]
+        delta = body.get("criticality", dep.settings["criticality"]) - dep.settings["criticality"]
+        if delta:
+            for held in dep.open.values():
+                for aid, (_, due) in held.items():
+                    self.totals.adjust(due, 0, 0, delta * self.advisories[aid].weight)
         dep.settings = {**dep.settings, **{k: v for k, v in body.items() if k != "day"}}
         return 200, {"deployment": dep.view()}
 
@@ -260,31 +317,6 @@ class Fleet:
         return {"exposures": rows, "has_more": False}
 
     def summary(self):
-        if self.cached_summary is None:
-            exposures = overdue = exploited = total = 0
-            for ident, dep in self.deployments.items():
-                if ident not in self.risk_profiles:
-                    self.risk_profiles[ident] = self.risk_profile(dep)
-                dates, flags, weights = self.risk_profiles[ident]
-                past_due = bisect_right(dates, self.day - 1)
-                exposures += len(dates)
-                overdue += past_due
-                exploited += flags
-                total += dep.settings["criticality"] * (weights[-1] + 4 * weights[past_due])
-            self.cached_summary = {"day": self.day, "open_exposures": exposures, "overdue": overdue,
-                                   "exploited_open": exploited, "risk": total}
-        return self.cached_summary
-
-    def risk_profile(self, dep):
-        dates_and_weights = []
-        exploited = 0
-        for held in dep.open.values():
-            for aid, (_, due) in held.items():
-                advisory = self.advisories[aid]
-                flagged = advisory.view["exploited_day"] is not None
-                exploited += flagged
-                dates_and_weights.append((due, advisory.view["severity"] * (10 if flagged else 1)))
-        dates_and_weights.sort()
-        dates = [day for day, _ in dates_and_weights]
-        weights = list(accumulate((weight for _, weight in dates_and_weights), initial=0))
-        return dates, exploited, weights
+        totals = self.totals
+        return {"day": self.day, "open_exposures": totals.open, "overdue": totals.overdue,
+                "exploited_open": totals.exploited, "risk": totals.risk}
