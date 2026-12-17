@@ -117,8 +117,10 @@ class Fleet:
                                     if adv.covers(number))
         return cached[version]
 
-    def scan(self, dep, rows, day):
-        inventory = {row["package"]: row["version"] for row in rows}
+    def scan(self, ident, inventory, day):
+        if day < self.day:
+            conflict("stale_time", "Day precedes the latest accepted day")
+        dep = self.deployments[ident]
         for name, version in inventory.items():
             if version not in self.releases.get(name, ()):
                 conflict("unknown_release", "Scanned package version is not released")
@@ -138,6 +140,11 @@ class Fleet:
                              if dep.packages.get(name) == inventory.get(name) and name in opened}
         dep.packages = inventory
         dep.last_scan_day = day
+        self.cached_summary = None
+        self.patch_rank = None
+        self.risk_profiles.pop(ident, None)
+        self.day = day
+        return dep
 
     def publish(self, body):
         ident = body["advisory_id"]
@@ -162,9 +169,9 @@ class Fleet:
         if day < self.day:
             conflict("stale_time", "Day precedes the latest accepted day")
         status, answer = getattr(self, f"write_{action}")(ident, body, saved_plan)
-        if day != self.day or action in ("publish", "exploit", "scan", "change"):
+        if day != self.day or action in ("publish", "exploit", "change"):
             self.cached_summary = None
-        if action in ("release", "publish", "exploit", "scan", "change"):
+        if action in ("release", "publish", "exploit", "change"):
             self.patch_rank = None
         if action in ("release", "publish"):
             self.patch_choices.pop(body["package"], None)
@@ -172,8 +179,6 @@ class Fleet:
             self.patch_choices.pop(self.advisories[ident].view["package"], None)
         if action in ("publish", "exploit"):
             self.risk_profiles.clear()
-        if action == "scan":
-            self.risk_profiles.pop(ident, None)
         self.day = day
         return status, answer
 
@@ -196,8 +201,8 @@ class Fleet:
         return 200, {"advisory": advisory.view}
 
     def write_scan(self, ident, body, saved_plan):
-        dep = self.deployments[ident]
-        self.scan(dep, body["packages"], body["day"])
+        inventory = {row["package"]: row["version"] for row in body["packages"]}
+        dep = self.scan(ident, inventory, body["day"])
         return 200, {"deployment": dep.view()}
 
     def write_change(self, ident, body, saved_plan):

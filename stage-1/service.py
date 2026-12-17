@@ -104,8 +104,8 @@ class State:
 
     def restore(self, event):
         # A scan's canonical request and receipt are already encoded in the row.
-        # Adjacent deployments often report the same inventory. Validate that
-        # request once and independently check every deployment's receipt.
+        # Validate recurring inventories once and independently check each
+        # scan date, deployment, and stored receipt.
         match = SCAN_RECORD.match(event)
         if match is not None:
             body_bytes, marker, answer = event[match.end():].partition(b",[200,")
@@ -143,13 +143,15 @@ class State:
         check.require(check.encode(key) == match[1] and caller in self.fleet.active_tokens
                       and (caller, key) not in self.retries, "Invalid journal caller or key")
         self.fleet.deployment(ident, caller)
-        body, packages = scan_receipt_parts(body_bytes)
-        status, computed = execute(self.fleet, "scan", ident, body)
-        check.require(status == 200, "Invalid stored scan response")
-        computed["deployment"]["packages"] = None
+        body_prefix = SCAN_BODY.match(body_bytes)
+        check.require(body_prefix is not None and body_bytes.endswith(b"}"), "Invalid stored scan")
+        day = int(body_prefix[1])
+        inventory, packages = scan_inventory(body_bytes[body_prefix.end():-1])
+        dep = self.fleet.scan(ident, inventory, day)
+        computed = {"deployment": {**dep.settings, "last_scan_day": day, "packages": None}}
         response = check.encode(computed).replace(b'"packages":null', packages, 1)
         check.require(answer == response + b"]]", "Invalid stored scan response")
-        self.remember(caller, key, f"/deployments/{ident}/scans", body_bytes, status, response, event)
+        self.remember(caller, key, f"/deployments/{ident}/scans", body_bytes, 200, response, event)
 
     @classmethod
     def import_document(cls, payload):
@@ -164,15 +166,17 @@ class State:
 
 
 SCAN_RECORD = re.compile(rb'^\["scanner",("(?:[^"\\]|\\.)*"),"/deployments/([A-Za-z0-9_.:-]+)/scans",')
+SCAN_BODY = re.compile(rb'^\{"day":(0|[1-9][0-9]*),"packages":')
 
 
-@lru_cache(maxsize=128)
-def scan_receipt_parts(body_bytes):
-    body = check.decode(body_bytes)
-    check.write("scan", body)
-    check.require(check.encode(body) == body_bytes, "Invalid journal encoding")
-    rows = sorted(body["packages"], key=lambda row: row["package"])
-    return body, b'"packages":' + check.encode(rows)
+@lru_cache(maxsize=1024)
+def scan_inventory(payload):
+    rows = check.decode(payload)
+    check.scan(rows)
+    check.require(check.encode(rows) == payload, "Invalid journal encoding")
+    inventory = {row["package"]: row["version"] for row in rows}
+    sorted_rows = sorted(rows, key=lambda row: row["package"])
+    return inventory, b'"packages":' + check.encode(sorted_rows)
 
 
 def validate_key(key):
