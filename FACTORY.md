@@ -10,6 +10,10 @@ Foundry is a 100% generic, domain-independent, event-driven 4-seat software dark
 | `@foundrytest` | Blind Spec-First Black-Box Tester | Codex | `gpt-6.3-astra` | `medium` | `foundrytest <foundrytest@local>` |
 | `@foundrybuild` | Full-Stack Service, Optimizer & UI Builder | Codex | `gpt-6.2-sol` | `medium` | `foundrybuild <foundrybuild@local>` |
 | `@foundryreview` | Independent Adversarial Spec-Auditor | Codex | `gpt-6.3-astra` | `medium` | `foundryreview <foundryreview@local>` |
+| `@agylead` | Stage 4 Coordinator & Single Router | Antigravity (ACP) | `gemini-4-neon` | default | `agylead <agylead@local>` |
+| `@agytest` | Stage 4 Blind Spec-First Black-Box Tester | Antigravity (ACP) | `claude-opus-5-5` | default | `agytest <agytest@local>` |
+| `@agybuild` | Stage 4 Full-Stack Service, Optimizer & UI Builder | Antigravity (ACP) | `gemini-4-neon` | default | `agybuild <agybuild@local>` |
+| `@agyreview` | Stage 4 Independent Adversarial Spec-Auditor | Antigravity (ACP) | `claude-opus-5-5` | default | `agyreview <agyreview@local>` |
 
 ## 2. How to Stand Up This Factory
 
