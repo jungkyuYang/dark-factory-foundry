@@ -176,6 +176,7 @@ class Fleet:
         self.used_tokens = set()
         self.coverage = defaultdict(dict)
         self.coverage_sets = defaultdict(dict)
+        self.exposure_cohorts = {}
         self.verified_inventory = None
         self.totals = ExposureTotals()
         self.patch_choices = {}
@@ -242,9 +243,12 @@ class Fleet:
                 continue
             if coverage and not previous:
                 exposures = opened_cohort(coverage, day)
-                for aid, (_, due) in exposures.items():
-                    self.exposure_delta(aid, due, criticality, 1)
+                self.exposure_deltas(exposures, criticality, 1)
                 opened[name] = exposures
+                continue
+            if not coverage:
+                if previous:
+                    self.exposure_deltas(previous, criticality, -1)
                 continue
             exposures = {}
             for aid, interval in coverage:
@@ -261,8 +265,7 @@ class Fleet:
                         self.exposure_delta(aid, due, criticality, -1)
         for name, previous in dep.open.items():
             if name not in inventory:
-                for aid, (_, due) in previous.items():
-                    self.exposure_delta(aid, due, criticality, -1)
+                self.exposure_deltas(previous, criticality, -1)
         dep.open = opened
         dep.patch_targets = {name: target for name, target in dep.patch_targets.items()
                              if dep.packages.get(name) == inventory.get(name) and name in opened}
@@ -282,6 +285,26 @@ class Fleet:
         flagged = advisory.view["exploited_day"] is not None
         self.totals.adjust(due, count, count if flagged else 0,
                            criticality * advisory.weight * count)
+
+    def exposure_deltas(self, exposures, criticality, sign):
+        """Apply a shared exposure cohort once per deadline bucket."""
+        key = id(exposures)
+        cached = self.exposure_cohorts.get(key)
+        if cached is None:
+            buckets = {}
+            for aid, (_, due) in exposures.items():
+                advisory = self.advisories[aid]
+                bucket = buckets.setdefault(due, [0, 0, 0])
+                bucket[0] += 1
+                bucket[1] += advisory.view["exploited_day"] is not None
+                bucket[2] += advisory.weight
+            # The retained immutable map keeps its identity unique until eviction.
+            cached = exposures, tuple(buckets.items())
+            if len(self.exposure_cohorts) >= 1024:
+                self.exposure_cohorts.pop(next(iter(self.exposure_cohorts)))
+            self.exposure_cohorts[key] = cached
+        for due, (count, exploited, weight) in cached[1]:
+            self.totals.adjust(due, sign * count, sign * exploited, sign * criticality * weight)
 
     def advance(self, day, boundary):
         self.summary_history.extend(boundary)
@@ -376,6 +399,7 @@ class Fleet:
                 weight = 9 * advisory.view["severity"] * dep.settings["criticality"]
                 self.totals.adjust(dates[1], 0, 1, weight)
         advisory.view = dict(advisory.view, exploited_day=body["day"])
+        self.exposure_cohorts.clear()
         return 200, {"advisory": advisory.view}
 
     def write_scan(self, ident, body, saved_plan):
