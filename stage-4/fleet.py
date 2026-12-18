@@ -4,10 +4,14 @@ from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
+from operator import itemgetter
 
 import planner
 from validation import conflict, missing, package_key
 from versions import HIGHEST, LOWEST, order
+
+ITEM_DAY = itemgetter(0)
+ITEM_CDAY = itemgetter(3)
 
 
 def deadline(severity):
@@ -68,7 +72,7 @@ class Advisory:
             published_day=day,
             published_seq=seq,
             revisions=[(day, seq, merged, sev)],
-            range_events=[(day, seq, merged)],
+            range_events=[(day, seq, merged, {})],
         )
 
     def covers(self, version):
@@ -77,7 +81,7 @@ class Advisory:
     def severity_on(self, day):
         if len(self.revisions) == 1:
             return self.revisions[0][3]
-        idx = bisect_right(self.revisions, day, key=lambda r: r[0]) - 1
+        idx = bisect_right(self.revisions, day, key=ITEM_DAY) - 1
         return self.revisions[idx][3]
 
     def is_exploited(self, day, seq_limit=None):
@@ -105,7 +109,9 @@ class Deployment:
     scans: list = field(default_factory=list)
     # [(scan_day, scan_seq)] for scans that arrived with scan_day < fleet.day
     late_scans: list = field(default_factory=list)
+    late_version: int = 0
     ran: set = field(default_factory=set)
+    ecosystems: set = field(default_factory=set)
     changes: list = field(default_factory=list)
     # advisory_id -> [(from_day, until_day)]
     acceptances: dict = field(default_factory=dict)
@@ -114,7 +120,7 @@ class Deployment:
         settings, scanned, packages = self.settings, self.last_scan_day, self.packages
         if day is not None:
             scanned, packages = self.inventory_at(day)
-            settings = self.changes[bisect_right(self.changes, day, key=lambda row: row[0]) - 1][1]
+            settings = self.changes[bisect_right(self.changes, day, key=ITEM_DAY) - 1][1]
         return {**settings, "last_scan_day": scanned,
                 "packages": [{"ecosystem": kind, "package": package, "version": version}
                              for (kind, package), version in sorted(packages.items())]}
@@ -122,10 +128,10 @@ class Deployment:
     def criticality_at(self, day):
         if len(self.changes) == 1:
             return self.changes[0][1]["criticality"]
-        return self.changes[bisect_right(self.changes, day, key=lambda row: row[0]) - 1][1]["criticality"]
+        return self.changes[bisect_right(self.changes, day, key=ITEM_DAY) - 1][1]["criticality"]
 
     def inventory_at(self, day, seq_limit=None):
-        index = bisect_right(self.scans, day, key=lambda row: row[0])
+        index = bisect_right(self.scans, day, key=ITEM_DAY)
         if seq_limit is None:
             if index:
                 row = self.scans[index - 1]
@@ -203,6 +209,8 @@ class Fleet:
         self.patch_rank = None
         self.summary_cache = {}
         self.known_dep_cache = {}
+        self.last_range_event_day = -1
+        self.pkg_last_range_day = {}
         if initial is not None:
             for role in ("ops", "feed", "scanner"):
                 self.assign_token((role, ""), initial[f"{role}_token"])
@@ -267,6 +275,8 @@ class Fleet:
         is_late = day < self.day
         seq = self.accept_day(day)
         dep.ran.update(inventory)
+        for pkg in inventory:
+            dep.ecosystems.add(pkg[0])
         if not is_late:
             dep.scans.append((day, seq, inventory))
             if inventory is dep.packages:
@@ -291,11 +301,25 @@ class Fleet:
             dep.packages = inventory
             dep.last_scan_day = day
         else:
+            if day == 0:
+                open_before = {}
+                kept_closed = []
+            else:
+                cut = bisect_left(dep.closed, day, key=ITEM_CDAY)
+                kept_closed = dep.closed[:cut]
+                open_before = self._open_at_prev_day(dep, day - 1, cut)
             dep.late_scans.append((day, seq))
+            dep.late_version += 1
             insort(dep.scans, (day, seq, inventory), key=lambda row: (row[0], row[1]))
             dep.last_scan_day = dep.scans[-1][0]
             dep.packages = dep.scans[-1][2]
-            dep.open, dep.closed = self.rebuild_deployment(dep)
+            dep.open, new_closed = self.replay_window(
+                dep, day, end_day=None, seq_limit=None,
+                open_before=open_before, record_closed=True,
+            )
+            if new_closed:
+                kept_closed.extend(new_closed)
+            dep.closed = kept_closed
             dep.patch_targets.clear()
         self.patch_rank = None
         return dep
@@ -340,56 +364,103 @@ class Fleet:
                         closed_rows.append((aid, name, oday, day))
         return opened, tuple(closed_rows)
 
-    def rebuild_deployment(self, dep, seq_limit=None):
-        scans = dep.scans if seq_limit is None else [s for s in dep.scans if s[1] < seq_limit]
-        if not scans:
-            return {}, []
-        first_moment = (scans[0][0], scans[0][1])
-        moments = [(s_day, s_seq, True, inv) for s_day, s_seq, inv in scans]
-        adv_ranges = defaultdict(dict)
-        for pkg in dep.ran:
-            for aid, adv in self.by_package[pkg].items():
-                if seq_limit is not None and adv.published_seq >= seq_limit:
-                    continue
-                withdrawn_active = (adv.withdrawn_seq is not None and
-                                    (seq_limit is None or adv.withdrawn_seq < seq_limit))
-                w_moment = (adv.withdrawn_day, adv.withdrawn_seq) if withdrawn_active else None
-                if w_moment is not None and w_moment < first_moment:
-                    continue
-                pre_ranges = None
-                for r_day, r_seq, r_ranges in adv.range_events:
-                    if seq_limit is not None and r_seq >= seq_limit:
-                        break
-                    if (r_day, r_seq) < first_moment:
-                        pre_ranges = r_ranges
-                    else:
-                        moments.append((r_day, r_seq, False, (aid, pkg, r_ranges)))
-                if pre_ranges is not None:
-                    adv_ranges[pkg][aid] = pre_ranges
-                if w_moment is not None:
-                    moments.append((w_moment[0], w_moment[1], False, (aid, pkg, None)))
-        moments.sort(key=lambda m: (m[0], m[1]))
-        running = {}
-        running_ord = {}
+    @staticmethod
+    def _open_at_prev_day(dep, prev_day, cut):
         open_by_pkg = {}
+        for pkg, held in dep.open.items():
+            kept = {aid: oday for aid, oday in held.items() if oday <= prev_day}
+            if kept:
+                open_by_pkg[pkg] = kept
+        closed = dep.closed
+        for idx in range(cut, len(closed)):
+            aid, pkg, oday, _ = closed[idx]
+            if oday <= prev_day:
+                bucket = open_by_pkg.get(pkg)
+                if bucket is None:
+                    open_by_pkg[pkg] = {aid: oday}
+                else:
+                    bucket[aid] = oday
+        return open_by_pkg
+
+    def replay_window(self, dep, start_day, end_day=None, seq_limit=None,
+                      open_before=None, record_closed=False):
+        open_by_pkg = {} if open_before is None else open_before
+        idx_start = bisect_left(dep.scans, start_day, key=ITEM_DAY)
+        running = dep.scans[idx_start - 1][2] if idx_start > 0 else {}
+        idx_end = len(dep.scans) if end_day is None else bisect_right(dep.scans, end_day, lo=idx_start, key=ITEM_DAY)
+        if seq_limit is None:
+            window_scans = dep.scans[idx_start:idx_end]
+        else:
+            window_scans = [s for s in dep.scans[idx_start:idx_end] if s[1] < seq_limit]
+        dynamic_pkgs = set()
+        if self.last_range_event_day >= start_day:
+            pkg_last = self.pkg_last_range_day
+            for pkg in dep.ran:
+                if pkg_last.get(pkg, -1) >= start_day:
+                    dynamic_pkgs.add(pkg)
+        if not window_scans and not dynamic_pkgs:
+            return open_by_pkg, []
+        adv_ranges = {}
+        moments = [(s_day, s_seq, True, inv) for s_day, s_seq, inv in window_scans]
+        if dynamic_pkgs:
+            for pkg in dynamic_pkgs:
+                pkg_advs = {}
+                for aid, adv in self.by_package[pkg].items():
+                    if seq_limit is not None and adv.published_seq >= seq_limit:
+                        continue
+                    if end_day is not None and adv.published_day > end_day:
+                        continue
+                    if adv.withdrawn_day is not None and adv.withdrawn_day < start_day:
+                        continue
+                    withdrawn_active = (
+                        adv.withdrawn_seq is not None
+                        and (seq_limit is None or adv.withdrawn_seq < seq_limit)
+                        and (end_day is None or adv.withdrawn_day <= end_day)
+                    )
+                    pre_entry = None
+                    for r_day, r_seq, r_ranges, r_cache in adv.range_events:
+                        if seq_limit is not None and r_seq >= seq_limit:
+                            break
+                        if end_day is not None and r_day > end_day:
+                            break
+                        if r_day < start_day:
+                            pre_entry = (r_ranges, r_cache)
+                        else:
+                            moments.append((r_day, r_seq, False, (aid, pkg, (r_ranges, r_cache))))
+                    if pre_entry is not None:
+                        pkg_advs[aid] = pre_entry
+                    if withdrawn_active:
+                        moments.append((adv.withdrawn_day, adv.withdrawn_seq, False, (aid, pkg, None)))
+                adv_ranges[pkg] = pkg_advs
+            if len(moments) > 1:
+                moments.sort(key=lambda m: (m[0], m[1]))
         closed = []
+        running_ord = {}
         for m_day, _, is_scan, payload in moments:
             if not is_scan:
-                aid, pkg, new_ranges = payload
-                if new_ranges is None:
+                aid, pkg, entry = payload
+                if entry is None:
                     adv_ranges[pkg].pop(aid, None)
                     held = open_by_pkg.get(pkg)
                     if held and aid in held:
                         oday = held.pop(aid)
-                        if oday < m_day:
+                        if record_closed and oday < m_day:
                             closed.append((aid, pkg, oday, m_day))
                         if not held:
                             del open_by_pkg[pkg]
                 else:
-                    adv_ranges[pkg][aid] = new_ranges
-                    v_ord = running_ord.get(pkg)
-                    if v_ord is not None:
-                        covered = ranges_cover(new_ranges, v_ord)
+                    adv_ranges[pkg][aid] = entry
+                    ver = running.get(pkg)
+                    if ver is not None:
+                        v_ord = running_ord.get(pkg)
+                        if v_ord is None:
+                            v_ord = order(pkg[0], ver)
+                            running_ord[pkg] = v_ord
+                        r_ranges, r_cache = entry
+                        covered = r_cache.get(v_ord)
+                        if covered is None:
+                            covered = ranges_cover(r_ranges, v_ord)
+                            r_cache[v_ord] = covered
                         held = open_by_pkg.get(pkg)
                         if covered:
                             if held is None:
@@ -398,59 +469,107 @@ class Fleet:
                                 held[aid] = m_day
                         elif held and aid in held:
                             oday = held.pop(aid)
-                            if oday < m_day:
+                            if record_closed and oday < m_day:
                                 closed.append((aid, pkg, oday, m_day))
                             if not held:
                                 del open_by_pkg[pkg]
             else:
                 new_inv = payload
+                if new_inv is running:
+                    continue
                 for pkg in list(open_by_pkg):
                     if pkg not in new_inv:
                         held = open_by_pkg.pop(pkg)
-                        for aid, oday in held.items():
-                            if oday < m_day:
-                                closed.append((aid, pkg, oday, m_day))
-                new_ord = {}
-                for pkg, ver in new_inv.items():
-                    old_ver = running.get(pkg)
-                    if old_ver == ver:
-                        new_ord[pkg] = running_ord[pkg]
-                        continue
-                    v_ord = order(pkg[0], ver)
-                    new_ord[pkg] = v_ord
-                    pkg_advs = adv_ranges.get(pkg)
-                    prev_held = open_by_pkg.get(pkg)
-                    if not pkg_advs:
-                        if prev_held:
-                            del open_by_pkg[pkg]
-                            for aid, oday in prev_held.items():
+                        if record_closed:
+                            for aid, oday in held.items():
                                 if oday < m_day:
                                     closed.append((aid, pkg, oday, m_day))
+                if running_ord:
+                    running_ord = {
+                        pkg: running_ord[pkg]
+                        for pkg in new_inv
+                        if pkg in running_ord and running.get(pkg) == new_inv[pkg]
+                    }
+                for pkg, ver in new_inv.items():
+                    if running.get(pkg) == ver:
                         continue
-                    next_held = {}
-                    for aid, r_ranges in pkg_advs.items():
-                        if ranges_cover(r_ranges, v_ord):
-                            next_held[aid] = prev_held[aid] if (prev_held and aid in prev_held) else m_day
-                    if prev_held:
-                        for aid, oday in prev_held.items():
-                            if aid not in next_held and oday < m_day:
-                                closed.append((aid, pkg, oday, m_day))
-                    if next_held:
+                    prev_held = open_by_pkg.get(pkg)
+                    if pkg not in dynamic_pkgs:
+                        coverage = self.covering(pkg, ver)
+                        if not coverage:
+                            if prev_held:
+                                del open_by_pkg[pkg]
+                                if record_closed:
+                                    for aid, oday in prev_held.items():
+                                        if oday < m_day:
+                                            closed.append((aid, pkg, oday, m_day))
+                            continue
+                        if prev_held:
+                            next_held = {aid: prev_held[aid] if aid in prev_held else m_day for aid in coverage}
+                            if record_closed:
+                                for aid, oday in prev_held.items():
+                                    if aid not in next_held and oday < m_day:
+                                        closed.append((aid, pkg, oday, m_day))
+                        else:
+                            next_held = {aid: m_day for aid in coverage}
                         open_by_pkg[pkg] = next_held
-                    elif prev_held:
-                        del open_by_pkg[pkg]
+                    else:
+                        pkg_advs = adv_ranges[pkg]
+                        if not pkg_advs:
+                            if prev_held:
+                                del open_by_pkg[pkg]
+                                if record_closed:
+                                    for aid, oday in prev_held.items():
+                                        if oday < m_day:
+                                            closed.append((aid, pkg, oday, m_day))
+                            continue
+                        v_ord = order(pkg[0], ver)
+                        running_ord[pkg] = v_ord
+                        next_held = {}
+                        for aid, (r_ranges, r_cache) in pkg_advs.items():
+                            cov = r_cache.get(v_ord)
+                            if cov is None:
+                                cov = ranges_cover(r_ranges, v_ord)
+                                r_cache[v_ord] = cov
+                            if cov:
+                                next_held[aid] = prev_held[aid] if (prev_held and aid in prev_held) else m_day
+                        if record_closed and prev_held:
+                            for aid, oday in prev_held.items():
+                                if aid not in next_held and oday < m_day:
+                                    closed.append((aid, pkg, oday, m_day))
+                        if next_held:
+                            open_by_pkg[pkg] = next_held
+                        elif prev_held:
+                            del open_by_pkg[pkg]
                 running = new_inv
-                running_ord = new_ord
         return open_by_pkg, closed
 
     def deployment_timeline(self, ident, dep, day, seq_limit):
-        if seq_limit is None or not dep.has_late_scan_affecting(day, seq_limit):
+        if seq_limit is None or not dep.late_scans:
             return dep.open, dep.closed
-        key = (ident, seq_limit)
+        d0 = None
+        excl = []
+        for s_day, s_seq in dep.late_scans:
+            if s_day <= day and s_seq >= seq_limit:
+                if d0 is None or s_day < d0:
+                    d0 = s_day
+                excl.append(s_seq)
+        if d0 is None:
+            return dep.open, dep.closed
+        key = (ident, dep.late_version, day, tuple(excl))
         cached = self.known_dep_cache.get(key)
         if cached is None:
-            cached = self.rebuild_deployment(dep, seq_limit)
-            if len(self.known_dep_cache) >= 2048:
+            if d0 == 0:
+                open_before = {}
+            else:
+                cut = bisect_left(dep.closed, d0, key=ITEM_CDAY)
+                open_before = self._open_at_prev_day(dep, d0 - 1, cut)
+            open_at_day, _ = self.replay_window(
+                dep, d0, end_day=day, seq_limit=seq_limit,
+                open_before=open_before, record_closed=False,
+            )
+            cached = (open_at_day, ())
+            if len(self.known_dep_cache) >= 4096:
                 self.known_dep_cache.pop(next(iter(self.known_dep_cache)))
             self.known_dep_cache[key] = cached
         return cached
@@ -522,6 +641,10 @@ class Fleet:
         package = package_key(body)
         self.by_package[package][aid] = advisory
         self.active_by_package[package][aid] = advisory
+        if day > self.last_range_event_day:
+            self.last_range_event_day = day
+        if day > self.pkg_last_range_day.get(package, -1):
+            self.pkg_last_range_day[package] = day
         self.coverage.pop(package, None)
         self.coverage_sets.pop(package, None)
         self.scan_transitions.clear()
@@ -550,7 +673,11 @@ class Fleet:
         advisory.revisions.append((day, seq, new_ranges, new_severity))
         if "ranges" in body:
             advisory.ranges = new_ranges
-            advisory.range_events.append((day, seq, new_ranges))
+            advisory.range_events.append((day, seq, new_ranges, {}))
+            if day > self.last_range_event_day:
+                self.last_range_event_day = day
+            if day > self.pkg_last_range_day.get(package, -1):
+                self.pkg_last_range_day[package] = day
             self.coverage.pop(package, None)
             self.coverage_sets.pop(package, None)
             self.scan_transitions.clear()
@@ -594,6 +721,10 @@ class Fleet:
         advisory.withdrawn_seq = seq
         advisory.view = {**advisory.view, "withdrawn_day": day}
         self.active_by_package[package].pop(ident, None)
+        if day > self.last_range_event_day:
+            self.last_range_event_day = day
+        if day > self.pkg_last_range_day.get(package, -1):
+            self.pkg_last_range_day[package] = day
         self.coverage.pop(package, None)
         self.coverage_sets.pop(package, None)
         self.scan_transitions.clear()
@@ -731,6 +862,8 @@ class Fleet:
             dep = self.deployments[ident]
             if ident < after[0] or (caller[0] == "team" and dep.settings["team_id"] != caller[1]):
                 continue
+            if ecosystem is not None and ecosystem not in dep.ecosystems:
+                continue
             open_by_pkg, closed_list = self.deployment_timeline(ident, dep, day, seq_limit)
             items = []
             if live_read:
@@ -747,10 +880,13 @@ class Fleet:
                     for aid, oday in held.items():
                         if oday <= day and (ident != after[0] or aid > after[1]):
                             items.append((aid, pkg, oday))
-                for aid, pkg, oday, cday in closed_list:
-                    if oday <= day < cday and (ecosystem is None or pkg[0] == ecosystem):
-                        if ident != after[0] or aid > after[1]:
-                            items.append((aid, pkg, oday))
+                if closed_list:
+                    start = bisect_right(closed_list, day, key=ITEM_CDAY)
+                    for idx in range(start, len(closed_list)):
+                        aid, pkg, oday, _ = closed_list[idx]
+                        if oday <= day and (ecosystem is None or pkg[0] == ecosystem):
+                            if ident != after[0] or aid > after[1]:
+                                items.append((aid, pkg, oday))
             if not items:
                 continue
             items.sort()
@@ -828,20 +964,23 @@ class Fleet:
                             risk += crit * base_w * 5
                         else:
                             risk += crit * base_w
-                for aid, _, oday, cday in closed_list:
-                    if not (oday <= day < cday):
-                        continue
-                    iv, is_exp, base_w = adv_info[aid]
-                    open_count += 1
-                    if is_exp:
-                        exploited_count += 1
-                    if acceptances and dep.accepted_until(aid, day) is not None:
-                        continue
-                    if day > oday + iv:
-                        overdue_count += 1
-                        risk += crit * base_w * 5
-                    else:
-                        risk += crit * base_w
+                if closed_list:
+                    start = bisect_right(closed_list, day, key=ITEM_CDAY)
+                    for idx in range(start, len(closed_list)):
+                        aid, _, oday, _ = closed_list[idx]
+                        if oday > day:
+                            continue
+                        iv, is_exp, base_w = adv_info[aid]
+                        open_count += 1
+                        if is_exp:
+                            exploited_count += 1
+                        if acceptances and dep.accepted_until(aid, day) is not None:
+                            continue
+                        if day > oday + iv:
+                            overdue_count += 1
+                            risk += crit * base_w * 5
+                        else:
+                            risk += crit * base_w
         result = {"day": day, "open_exposures": open_count, "overdue": overdue_count,
                   "exploited_open": exploited_count, "risk": risk}
         if len(self.summary_cache) >= 256:

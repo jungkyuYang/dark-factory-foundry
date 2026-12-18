@@ -31,7 +31,7 @@ def crane_part(value):
     return (*runs, ((0,), 0))
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=32768)
 def order(ecosystem, value):
     if len(value) > 64:
         raise ValueError("Version is too long")
