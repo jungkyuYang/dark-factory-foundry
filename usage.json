@@ -1,0 +1,24 @@
+{
+  "workspace": "C:\\Users\\didwj\\Desktop\\code\\personal\\dark-factory-foundry",
+  "sessions": 12,
+  "models": {
+    "gpt-6.2-sol": {
+      "input": 1288594,
+      "cache_write": 0,
+      "cache_read": 113120484,
+      "output": 356753,
+      "first": "2026-12-17T04:21:45.797Z",
+      "last": "2026-12-17T11:16:23.492Z",
+      "sessions": 6
+    },
+    "gpt-6.3-astra": {
+      "input": 523208,
+      "cache_write": 0,
+      "cache_read": 18294428,
+      "output": 82897,
+      "first": "2026-12-17T04:23:35.269Z",
+      "last": "2026-12-17T11:36:42.088Z",
+      "sessions": 6
+    }
+  }
+}
