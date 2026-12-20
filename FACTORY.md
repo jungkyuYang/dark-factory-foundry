@@ -64,6 +64,20 @@ Any team can stand up Foundry on a brand-new multi-stage HTTP/UI challenge **wit
 
 ## 3. Key Design Choices, Deterministic Guardrails & Tradeoffs
 
+```mermaid
+flowchart TD
+  D["Single Human Dispatch<br/>(Clean Stage Room)"] --> L["@lead: Spec Coverage Matrix<br/>+ Strict 1-Seat Router"]
+  L -->|"@test"| T["Blind Black-Box Suite<br/>Committed First (stage-N/tests/)"]
+  T --> L
+  L -->|"@build (tests locked)"| B["Copy-Forward + Implement<br/>+ Optimize Against Simulator"]
+  B --> V{"@lead Disk Check:<br/>git rev-parse HEAD & git show?"}
+  V -->|"Stale / Hallucinated SHA<br/>(e.g. Stage 4 02ba2d3a)"| B
+  V -->|"Verified On-Disk Commit"| R["@review (Separate Model Family):<br/>Isolated Harness + Max-Volume Stress + UI"]
+  R -->|"REJECT + Repro + Budget"| L
+  R -->|"Test Fixture Bug"| T
+  R -->|"APPROVE / Verified Fix"| S["Seal stage-N/ (Immutable)"]
+```
+
 1. **Blind-Test-First Single-Router Topology (`lead → test → lead → build → lead → review → lead`)**:
    - The tester reads ONLY the raw stage spec and commits black-box holdout tests under `stage-N/tests/` **before** any service code is written. This eliminates confirmation bias, defends against hidden holdout suites (which cover 91–97% of graded checks on Exposure), and guarantees genuine distributed authorship in Git.
    - Single-router handoffs (one directed `@handle` at a time) eliminate concurrent working-tree races and duplicate builds.
@@ -139,6 +153,20 @@ Verified from a clean fresh Git clone via `harness run --track exposure --repo <
      - Cold `GET /summary?as_of=170&known=179/178/177`: **`1,028–1,329 ms → 34.8 / 7.9 / 6.7 ms`** (**30×–185× faster**)
      - Cold post-import `known` summary: **`1,075 ms → 17.6 ms`** (**61× faster**)
      - 50 concurrent `known` summaries max: **`169.7 ms`**.
+
+### 5.3 Room-to-Commit Traceability Matrix (Judge Audit Shortcut)
+
+Every autonomous defect discovery, cross-seat routing decision, and fix in `room-1.json` .. `room-4.json` maps directly to immutable Git commits (`git log --stat`):
+
+| Stage & Room Export | Room Event / Autonomous Governance Action | Resulting Commit SHA | Author Seat | Verified Outcome |
+| :--- | :--- | :---: | :--- | :--- |
+| **Stage 1** (`room-1.json`, `ed9c4c1f`) | Blind black-box holdout tests committed before service code | `2cb9089` | `foundrytest` | Spec contracts locked pre-implementation |
+| **Stage 1** (`room-1.json`, `ed9c4c1f`) | `@foundryreview` REJECT Round 1 & 2 (12.63s burst, 19.96s 54k import) → cohort & packed-block refactor | `51f860f` .. `83c7194` | `foundrybuild` | `12.63s → 11ms`, `19.96s → 1.35s`, Stage 1 PASS |
+| **Stage 2** (`room-2.json`, `e2ac69f5`) | Blind Stage 2 tests committed first (`3aaf78b`); Wren fixture collision routed back to `@foundrytest` | `3aaf78b`, `9f9c8e1` | `foundrytest` | Zero builder tampering with test suite |
+| **Stage 2** (`room-2.json`, `e2ac69f5`) | `@foundryreview` caught atomic 422, 9k restore, dashboard race & bigint precision → fixed & explicit `APPROVE` | `c4488ac`, `ade875b`, `bf6a76a` | `foundrybuild` | 48 Chromium screenshots clean; Stage 1→2 upgrade PASS |
+| **Stage 3** (`room-3.json`, `9d959c6d`) | Blind Stage 3 dependency/history tests committed first → high-churn restore batching & proof reuse | `68dcf49` → `724cfb1`, `4e2b57e` | `foundrytest` / `foundrybuild` | 54k restore `1.63–1.69s`; unseen avg **72.8%** |
+| **Stage 4** (`room-4.json`, `5737dded`) | Blind Stage 4 tests (`230a42f`) + full Stage 4 service (`84f0094`) → `@agyreview` hard REJECT D1 (`1,089ms`) | `230a42f`, `84f0094` | `agytest` / `agybuild` | Blocking cold `known` defect isolated with repro |
+| **Stage 4** (`room-4.json`, `5737dded`) | `@agylead` blocked hallucinated SHA `02ba2d3a` on disk → bounded 14-day window replay + coverage cache | `3c3b19b` | `agybuild` | `1,089ms → 4.9ms` (222×); Stage 1→4 isolated PASS |
 
 ---
 
